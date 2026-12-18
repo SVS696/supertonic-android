@@ -24,6 +24,9 @@ import com.brahmadeo.supertonic.tts.books.BookVoices
 import com.brahmadeo.supertonic.tts.books.BookVoiceRef
 import com.brahmadeo.supertonic.tts.books.BookVoiceCatalog
 import com.brahmadeo.supertonic.tts.books.prepare.BookPreparation
+import com.brahmadeo.supertonic.tts.books.prepare.PreparationGuard
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
 import com.brahmadeo.supertonic.tts.books.cloud.CloudBookSync
 import com.brahmadeo.supertonic.tts.books.cloud.CloudLibrarySettings
 import com.brahmadeo.supertonic.tts.books.cloud.CloudLibraryClient
@@ -81,6 +84,33 @@ class BooksActivity : ComponentActivity() {
                       catch (_: Exception) { packDownloadMessage = "Не удалось скачать русский пак. Проверьте интернет и повторите." }
                 }
                 var thinking by remember { mutableStateOf(prepPrefs.getBoolean("thinking", true)) }
+                var useGliner by remember { mutableStateOf(prepPrefs.getBoolean(PreparationGuard.GLINER_KEY, true)) }
+                var limitMinutes by remember { mutableIntStateOf(prepPrefs.getInt(PreparationGuard.LIMIT_KEY, 0)) }
+                var editLimit by remember { mutableStateOf(false) }
+                if (editLimit) {
+                    var input by remember { mutableStateOf(limitMinutes.toString()) }
+                    val minutes = PreparationGuard.parseMinutes(input)
+                    AlertDialog(
+                        onDismissRequest = { editLimit = false },
+                        title = { Text("Лимит подготовки книги") },
+                        text = {
+                            OutlinedTextField(value = input, onValueChange = { input = it },
+                                label = { Text("Минуты") }, singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                isError = minutes == null,
+                                supportingText = { Text(if (minutes == null) "Введите целое число от 0 до 2147483647."
+                                    else "0 — без общего лимита. Контроль зависания остаётся включён.") })
+                        },
+                        confirmButton = { TextButton(enabled = minutes != null && !preparation.running, onClick = {
+                            minutes?.let {
+                                limitMinutes = it
+                                prepPrefs.edit().putInt(PreparationGuard.LIMIT_KEY, it).apply()
+                                editLimit = false
+                            }
+                        }) { Text("Сохранить") } },
+                        dismissButton = { TextButton(onClick = { editLimit = false }) { Text("Отмена") } }
+                    )
+                }
                 var localFirst by remember { mutableStateOf(prepPrefs.getBoolean(BookPreparation.LOCAL_FIRST, true)) }
                 var repliesOn by remember { mutableStateOf(prepPrefs.getBoolean("replies", true)) }
                 var smartOn by remember { mutableStateOf(prepPrefs.getBoolean("smart", false)) }
@@ -246,12 +276,24 @@ class BooksActivity : ComponentActivity() {
                                         thinking = it; prepPrefs.edit().putBoolean("thinking", it).apply()
                                     })
                                 }
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                                    Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                                        Text("Локальный анализ GLiNER")
+                                        Text("Ищет персонажей и места по всему тексту до запросов LLM. На большой книге это может занять несколько часов. Если выключить, модель не загружается и не запускается.", style = MaterialTheme.typography.bodySmall)
+                                    }
+                                    Switch(checked = useGliner, enabled = !preparation.running, onCheckedChange = {
+                                        useGliner = it
+                                        prepPrefs.edit().putBoolean(PreparationGuard.GLINER_KEY, it).apply()
+                                    })
+                                }
+                                OutlinedButton(enabled = !preparation.running, onClick = { editLimit = true }) {
+                                    Text("Лимит подготовки: " + if (limitMinutes == 0) "без лимита (0)" else "$limitMinutes мин")
+                                }
+                                Text("Настройки действуют со следующего запуска, в том числе из очереди. Если ${PreparationGuard.STALL_MINUTES} минут нет прогресса, Skaz запросит остановку. Ограничения Android действуют отдельно.", style = MaterialTheme.typography.bodySmall)
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                     Column(Modifier.weight(1f).padding(end = 12.dp)) {
                                         Text("Сначала на телефоне")
-                                        Text("Персонажей собирает телефон (модель персонажей, правила имён), ударения и ё в готовом тексте ставят " +
-                                            "словари телефона. Облако — арбитр: проверяет состав и решает только спорные слова. Меньше облачных запросов; " +
-                                            "без сети книга всё равно готовится.",
+                                        Text("Телефон сопоставляет имена по правилам и применяет словари для ударений. Облако проверяет состав персонажей и спорные слова. Эти правила работают и без GLiNER.",
                                             style = MaterialTheme.typography.bodySmall)
                                     }
                                     Switch(checked = localFirst, enabled = !preparation.running, onCheckedChange = {

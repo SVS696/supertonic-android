@@ -7,6 +7,8 @@ import kotlinx.coroutines.flow.asStateFlow
 internal class BookRequestStats {
     private val current = MutableStateFlow("")
     val status = current.asStateFlow()
+    @Volatile var completed = 0L
+        private set
     private var sent = 0
     private var hits = 0
     private var inputChars = 0L
@@ -14,6 +16,7 @@ internal class BookRequestStats {
     private var active = ""
 
     fun reset() {
+        completed = 0L
         sent = 0; hits = 0; inputChars = 0; lastFailure = ""; active = ""
         current.value = ""
     }
@@ -23,6 +26,7 @@ internal class BookRequestStats {
     }
 
     fun cached() {
+        completed++
         hits++
         show("Готовый ответ из кэша")
     }
@@ -33,7 +37,10 @@ internal class BookRequestStats {
         show("Ожидание: $active")
     }
 
-    fun accepted() = show("Ответ принят: $active")
+    fun accepted() {
+        completed++
+        show("Ответ принят: $active")
+    }
 
     fun failed(error: Throwable?) {
         val reason = when (error) {

@@ -7,6 +7,7 @@ import android.app.Service
 import android.content.Intent
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import com.brahmadeo.supertonic.tts.BooksActivity
 import kotlinx.coroutines.*
@@ -34,7 +35,7 @@ class BookPreparationService : Service() {
         manager.createNotificationChannel(NotificationChannel("book_preparation", "Подготовка книг", NotificationManager.IMPORTANCE_LOW))
         startForeground(4207, notification(BookPreparation.State(true, "Подготовка книги")))
         if (wake?.isHeld != true) wake = (getSystemService(POWER_SERVICE) as PowerManager)
-            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Skaz:BookPreparation").apply { acquire(90 * 60 * 1000L) }
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Skaz:BookPreparation").apply { setReferenceCounted(false); acquire(20 * PreparationGuard.MINUTE) }
         if (!keepAlive) { keepAlive = true; com.brahmadeo.supertonic.tts.utils.SilentKeepAlive.start() }
         if (observer == null) observer = scope.launch {
             BookPreparation.state.collect { state ->
@@ -43,12 +44,38 @@ class BookPreparationService : Service() {
                 if (state.running) { manager.notify(4207, notification(state)); delay(1000) }
             }
         }
-        // In addition to each request's ten-minute deadline, bound the whole session.
-        if (limit == null) limit = scope.launch { delay(90 * 60 * 1000L); BookPreparation.stop() }
         BookPreparation.execute(this, uri, intent.getBooleanExtra("thinking", true), intent.getBooleanExtra("replies", true),
             intent.getLongExtra("replies_for", -1), intent.getBooleanExtra("smart", false), intent.getBooleanExtra("scenes", false),
             intent.getBooleanExtra("text", false), intent.getBooleanExtra("sounds", true), intent.getBooleanExtra("designed_voices", false))
         cancellation = BookPreparation.cancellationScope()
+        if (limit == null) limit = scope.launch {
+            val minutes = getSharedPreferences("book_preparation", MODE_PRIVATE)
+                .getInt(PreparationGuard.LIMIT_KEY, 0)
+            val started = SystemClock.elapsedRealtime()
+            val guard = PreparationGuard(started, minutes)
+            var renewed = started
+            while (isActive && cancellation?.isCancelled == false) {
+                val state = BookPreparation.state.value
+                if (!state.running) break
+                val now = SystemClock.elapsedRealtime()
+                val reason = when (guard.check(now, PreparationGuard.Progress(
+                    state.stage, state.done, state.sounds, BookPreparation.completedRequests))) {
+                    PreparationGuard.Stop.LIMIT -> "Истёк лимит подготовки: $minutes мин."
+                    PreparationGuard.Stop.STALLED -> "Нет прогресса ${PreparationGuard.STALL_MINUTES} мин. Этап: ${state.stage}."
+                    null -> null
+                }
+                if (reason != null) {
+                    BookPreparation.stopWithReason(reason)
+                    break
+                }
+                // A finite lease also protects the battery if the main loop itself locks up.
+                if (now - renewed >= 10 * PreparationGuard.MINUTE) {
+                    wake?.acquire(20 * PreparationGuard.MINUTE)
+                    renewed = now
+                }
+                delay(5000L)
+            }
+        }
         return START_REDELIVER_INTENT
     }
 
@@ -61,7 +88,7 @@ class BookPreparationService : Service() {
             .setProgress(state.total, state.done, state.total == 0)
             .addAction(android.R.drawable.ic_media_pause, "Остановить", stop).build()
     }
-    override fun onTimeout(startId: Int, fgsType: Int) { BookPreparation.stop(); stopSelf() }
+    override fun onTimeout(startId: Int, fgsType: Int) { BookPreparation.stopWithReason("Android ограничил время фоновой работы."); stopSelf() }
     override fun onDestroy() {
         cancellation?.cancel()
         scope.cancel()

@@ -147,6 +147,10 @@ object BookPreparation {
     }
     private val stats = BookRequestStats()
     val requests = stats.status
+    internal val completedRequests get() = stats.completed
+    @Volatile private var stopReason = ""
+    private fun stoppedMessage() = stopReason.ifEmpty { "Подготовка остановлена." } +
+        " Готовые ответы сохранены. Можно запустить книгу снова."
     private val mutable = MutableStateFlow(State())
     val state = mutable.asStateFlow()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -189,6 +193,7 @@ object BookPreparation {
         val ctx = context.applicationContext
         // A queued book is a file of the app (no permission to keep).
         if (uri.scheme != "file") ctx.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        stopReason = ""
         pendingSource = source
         mutable.value = State(running = true, stage = "Копирование книги", startedAt = System.currentTimeMillis())
         try {
@@ -213,6 +218,8 @@ object BookPreparation {
         }
         pendingSource = null
         BookQueue.started(ctx, uri)
+        if (cancellation == null) stopReason = ""
+        val useGliner = ctx.getSharedPreferences("book_preparation", 0).getBoolean(PreparationGuard.GLINER_KEY, true)
         val cancel = cancellation ?: LlmProviders.CloudCancellation()
         cancellation = cancel
         val startedAt = System.currentTimeMillis()
@@ -325,16 +332,18 @@ object BookPreparation {
                     var entitiesFound: com.brahmadeo.supertonic.tts.gliner.GlinerEntities.Result? = null
                     // Модели нет — качаем один раз, только по безлимитной сети: 1,1 ГБ посреди подготовки по мобильной
                     // сети недопустимы, без модели книга готовится как раньше.
-                    if (!com.brahmadeo.supertonic.tts.gliner.GlinerModel.installed(ctx) && !metered(ctx)) {
+                    if (useGliner && !com.brahmadeo.supertonic.tts.gliner.GlinerModel.installed(ctx) && !metered(ctx)) {
                         runCatching {
                             com.brahmadeo.supertonic.tts.gliner.GlinerModel.ensure(ctx) { done, all ->
+                                cancel.check()
                                 mutable.value = State(true,
                                     "Загрузка модели персонажей: ${done / (1024 * 1024)} из ${all / (1024 * 1024)} МБ",
                                     (done / (1024 * 1024)).toInt(), (all / (1024 * 1024)).toInt(), startedAt = startedAt)
                             }
                         }.onFailure { report(ctx, it) }
                     }
-                    if (com.brahmadeo.supertonic.tts.gliner.GlinerModel.installed(ctx)) {
+                    cancel.check()
+                    if (useGliner && com.brahmadeo.supertonic.tts.gliner.GlinerModel.installed(ctx)) {
                         // Кэш GLiNER — по тексту абзацев, автору и модели, без провайдера облака: смена облака или
                         // повторная подготовка той же книги не пересчитывают ~10 минут CPU («Идиот», 4577 абзацев).
                         val glinerKey = BookPreparationPlan.hash(("gliner-v${com.brahmadeo.supertonic.tts.gliner.GlinerEntities.CACHE_VERSION}\n" +
@@ -534,7 +543,7 @@ object BookPreparation {
                 sounds = null
                 if (runCatching { cancel.check() }.isFailure) {
                     stopped = true
-                    mutable.value = State(message = "Подготовка остановлена. Уже полученные ответы сохранены; можно выбрать книгу снова.")
+                    mutable.value = State(message = stoppedMessage())
                 } else {
                     // Книга не падает: копия файла и параметры уходят в очередь как «на паузе», ответы LLM уже в кэше.
                     // Разметка реплик уже готовой книги не ставится в очередь: её просто запускают снова.
@@ -551,11 +560,11 @@ object BookPreparation {
                 mutable.value = State(message = "Не удалось сохранить ответ LLM на телефоне. Проверьте свободное место. Автоповтор отключён.")
             } catch (_: CancellationException) {
                 stopped = true
-                mutable.value = State(message = "Подготовка остановлена. Уже полученные ответы сохранены; можно выбрать книгу снова.")
+                mutable.value = State(message = stoppedMessage())
             } catch (t: Exception) {
                 stopped = cancel.isCancelled
                 if (!stopped) report(ctx, t)
-                mutable.value = State(message = if (stopped) "Подготовка остановлена. Можно выбрать книгу снова." else safeError(t) + " [${t.javaClass.simpleName}]")
+                mutable.value = State(message = if (stopped) stoppedMessage() else safeError(t) + " [${t.javaClass.simpleName}]")
             } finally {
                 // Пауза, остановка или ошибка посреди LLM-этапов: звуки останавливаются, готовые клипы остаются.
                 sounds?.abort()
@@ -652,9 +661,12 @@ object BookPreparation {
     fun pauseOr(e: Exception): Exception = if (e !is CloudPause && outage(e))
         CloudPause(if (e.message.orEmpty().startsWith("API HTTP")) safeError(e) else e.javaClass.simpleName, e) else e
 
-    @Synchronized fun stop() {
-        if (!mutable.value.running) return
-        mutable.value = mutable.value.copy(stage = "Остановка…")
+    fun stop() = stopWithReason("")
+
+    @Synchronized internal fun stopWithReason(reason: String) {
+        if (!mutable.value.running || cancellation?.isCancelled == true) return
+        stopReason = reason
+        mutable.value = mutable.value.copy(stage = "Остановка… $reason".trimEnd())
         if (cancellation == null) cancellation = LlmProviders.CloudCancellation()
         cancellation?.cancel()
         // Disconnect only our HTTP requests; do not cancel foreground-service cleanup.
