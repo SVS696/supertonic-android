@@ -23,9 +23,9 @@ object BookQueue {
                      val thinking: Boolean, val failures: Int, val text: Boolean = false,
                      /** На паузе: облако отказало (лимит, токены, сеть); причина и когда продолжить сама. */
                      val pausedReason: String? = null, val resumeAt: Long = 0L, val pauses: Int = 0, val designedVoices: Boolean = false, val withSounds: Boolean = false,
-                     val stopped: Boolean = false) {
-        val paused: Boolean get() = !stopped && pausedReason != null
-        fun canStart(now: Boolean) = failures < MAX_FAILURES && (now || (!paused && !stopped))
+                     val stopped: Boolean = false, val permission: String = "", val needsApproval: String = "") {
+        val paused: Boolean get() = needsApproval.isEmpty() && !stopped && pausedReason != null
+        fun canStart(now: Boolean) = needsApproval.isEmpty() && failures < MAX_FAILURES && (now || (!paused && !stopped))
     }
     const val NIGHT_KEY = "book_queue_night"
     const val NIGHT_FROM = 0
@@ -63,14 +63,15 @@ object BookQueue {
             Entry(d.name, o.getString("name"), file, o.optBoolean("replies", true), o.optBoolean("smart"), o.optBoolean("scenes"),
                 o.optBoolean("thinking", true), o.optInt("failures"), o.optBoolean("text"),
                 o.optString("paused").takeIf { it.isNotEmpty() }, o.optLong("resume_at"), o.optInt("pauses"), o.optBoolean("designed_voices"), o.optBoolean("sounds", prefs(context).getBoolean("scenes_sounds", false)),
-                o.optBoolean("stopped"))
+                o.optBoolean("stopped"), o.optString("permission"),
+                if (o.has("permission")) o.optString("needsApproval") else "Подтвердите настройки после обновления")
         }.getOrNull() }?.sortedBy { it.id }.orEmpty()
         mutable.value = list
         return list
     }
 
     /** Copies [uri] into the queue (≤ 50 MB) with the current options. */
-    fun add(context: Context, uri: Uri, replies: Boolean, smart: Boolean, scenes: Boolean, thinking: Boolean, text: Boolean = false, designedVoices: Boolean = false, withSounds: Boolean = false): Entry {
+    fun add(context: Context, uri: Uri, replies: Boolean, smart: Boolean, scenes: Boolean, thinking: Boolean, text: Boolean = false, designedVoices: Boolean = false, withSounds: Boolean = false, permission: String = ""): Entry {
         val name = runCatching { context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
             if (it.moveToFirst()) it.getString(0) else null } }.getOrNull()?.trim()
             ?.takeIf { com.brahmadeo.supertonic.tts.books.BookFiles.validSourceName(it) } ?: "book.epub"
@@ -82,7 +83,7 @@ object BookQueue {
                 while (true) { val n = input.read(buf); if (n < 0) break; size += n
                     require(size <= EpubBook.MAX_BYTES) { "Файл книги больше 50 МБ" }; out.write(buf, 0, n) }
             } } ?: error("Не удалось открыть книгу")
-            writeEntry(d, JSONObject().put("name", name).put("replies", replies).put("smart", smart)
+            writeEntry(d, JSONObject().put("permission", permission).put("name", name).put("replies", replies).put("smart", smart)
                 .put("scenes", scenes).put("thinking", thinking).put("text", text).put("designed_voices", designedVoices).put("sounds", withSounds))
         } catch (t: Throwable) { d.deleteRecursively(); throw t }
         refresh(context); BookNightJob.schedule(context)
@@ -92,7 +93,7 @@ object BookQueue {
     /** Пауза подготовки из-за облака: книга [uri] (из очереди — та же запись; иначе копия [copy] или самого файла)
      * встаёт в очередь «на паузе» и продолжится сама через 1 / 5 / 15 / 30 мин, потом раз в час ([BookResumeJob]). */
     fun pause(context: Context, uri: Uri, copy: File?, replies: Boolean, smart: Boolean, scenes: Boolean, text: Boolean,
-              thinking: Boolean, reason: String, designedVoices: Boolean = false, withSounds: Boolean = false): Entry {
+              thinking: Boolean, reason: String, designedVoices: Boolean = false, withSounds: Boolean = false, permission: String = "", manual: Boolean = false): Entry {
         val queued = queued(context, uri)
         val d = queued ?: File(dir(context), System.currentTimeMillis().toString()).apply { mkdirs() }
         val o = if (queued != null) readEntry(d) else {
@@ -110,7 +111,14 @@ object BookQueue {
         }
         val pauses = o.optInt("pauses") + 1
         val delay = PAUSE_STEPS_MIN.getOrElse(pauses - 1) { PAUSE_STEPS_MIN.last() } * 60_000L
-        o.put("stopped", false).put("sounds", withSounds).put("paused", reason.ifBlank { "облако недоступно" }).put("resume_at", System.currentTimeMillis() + delay).put("pauses", pauses)
+        o.put("stopped", manual).put("sounds", withSounds).put("permission", permission)
+        if (manual) {
+            o.remove("paused")
+            o.put("needsApproval", reason)
+        } else {
+            o.remove("needsApproval")
+            o.put("paused", reason.ifBlank { "облако недоступно" }).put("resume_at", System.currentTimeMillis() + delay).put("pauses", pauses)
+        }
         writeEntry(d, o)
         refresh(context)
         BookResumeJob.schedule(context)
@@ -123,7 +131,7 @@ object BookQueue {
     fun resumePaused(context: Context, now: Boolean = false): Boolean {
         if (BookPreparation.state.value.running || com.brahmadeo.supertonic.tts.ambience.AmbienceGeneration.state.value.running) return false
         val next = refresh(context).filter { it.paused && (now || it.resumeAt <= System.currentTimeMillis()) }.minByOrNull { it.resumeAt } ?: return false
-        val source = runCatching { BookPreparation.source(context).withThinking(next.thinking) }.getOrNull() ?: return false
+        val source = runCatching { BookCloudPolicy.resolve(BookPreparation.source(context, allowLibrary = true).withThinking(next.thinking), next.permission) }.getOrNull() ?: return false
         return launch(context, next, source)
     }
 
@@ -142,7 +150,7 @@ object BookQueue {
         if (com.brahmadeo.supertonic.tts.ambience.AmbienceGeneration.state.value.running) return false
         // Книги на паузе ждут своего времени (BookResumeJob); «Подготовить сейчас» берёт и их.
         val next = refresh(context).firstOrNull { it.canStart(now) } ?: return false
-        val source = runCatching { BookPreparation.source(context).withThinking(next.thinking) }.getOrNull() ?: return false
+        val source = runCatching { BookCloudPolicy.resolve(BookPreparation.source(context, allowLibrary = true).withThinking(next.thinking), next.permission) }.getOrNull() ?: return false
         return launch(context, next, source)
     }
 
@@ -156,16 +164,24 @@ object BookQueue {
     @Volatile private var chain = false
     internal fun isRunning(id: String) = running == id
 
+    fun confirm(context: Context, entry: Entry, source: BookPreparation.Source): Boolean {
+        if (!entry.file.isFile || entry.needsApproval.isEmpty()) return false
+        chain = false
+        return launch(context, entry, source.withThinking(entry.thinking))
+    }
+
     @Synchronized private fun launch(context: Context, next: Entry, source: BookPreparation.Source): Boolean {
         if (BookPreparation.state.value.running) return false
         val previous = running
         return try {
             // Persist before starting the service: execute() may run before start() returns to us.
             val directory = File(dir(context), next.id)
-            writeEntry(directory, readEntry(directory).put("chain", chain))
+            val saved = readEntry(directory)
+            writeEntry(directory, JSONObject(saved.toString()).put("chain", chain)
+                .put("permission", BookCloudPolicy.consent(source)).put("needsApproval", ""))
             running = next.id
             BookPreparation.start(context, Uri.fromFile(next.file), source, replies = next.replies,
-                smart = next.smart, scenes = next.scenes, text = next.text, withSounds = next.withSounds, designedVoices = next.designedVoices).also { if (!it) running = previous }
+                smart = next.smart, scenes = next.scenes, text = next.text, withSounds = next.withSounds, designedVoices = next.designedVoices).also { if (!it) { running = previous; writeEntry(directory, saved) } }
         } catch (_: Exception) { running = previous; false }
     }
 
@@ -182,9 +198,16 @@ object BookQueue {
 
     /** From BookPreparation when a run ends: a queued book that was prepared leaves the queue, a failed one counts the
      * failure (twice — it stays, skipped, for the user to see); then the next one, while the night lasts. */
-    internal fun finished(context: Context, uri: Uri, prepared: Boolean, paused: Boolean = false, stopped: Boolean = false) {
+    internal fun finished(context: Context, uri: Uri, prepared: Boolean, paused: Boolean = false, stopped: Boolean = false,
+                          waitingForApproval: Boolean = false) {
         // Пауза облака — не неудача книги: счётчик ошибок не растёт, продолжение по таймеру.
         val directory = queued(context, uri)
+        if (waitingForApproval) {
+            val wasQueued = running != null
+            running = null
+            if (wasQueued) continueQueue(context)
+            return
+        }
         if (stopped) {
             running = null
             chain = false
@@ -215,6 +238,10 @@ object BookQueue {
         }
         refresh(context)
         BookResumeJob.schedule(context)
+        continueQueue(context)
+    }
+
+    private fun continueQueue(context: Context) {
         Handler(Looper.getMainLooper()).postDelayed({
             if (!startNext(context, now = chain)) { chain = false; BookNightJob.schedule(context) }
         }, 3000)

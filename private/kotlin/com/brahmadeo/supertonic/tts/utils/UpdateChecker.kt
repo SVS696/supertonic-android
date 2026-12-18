@@ -1,7 +1,6 @@
 package com.brahmadeo.supertonic.tts.utils
 
 import android.content.Context
-import android.util.Log
 import com.brahmadeo.supertonic.tts.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -11,7 +10,6 @@ import java.net.URL
 
 /** Only published, stable APK releases from this fork; models still come from upstream. */
 object UpdateChecker {
-    private const val TAG = "UpdateChecker"
     internal const val REPO = "SVS696/supertonic-android"
     private const val RELEASES_API = "https://api.github.com/repos/$REPO/releases"
     private const val PREFS = "SupertonicPrefs"
@@ -31,33 +29,17 @@ object UpdateChecker {
         val apkSha256: String?,
     )
 
-    /**
-     * @param force ignore the 24h throttle and the "skip this version" flag
-     *              (used by an explicit "Check for updates" menu action).
-     */
+    /** Manual checks ignore both the hourly throttle and skipped tags. Errors propagate to the UI. */
     suspend fun check(context: Context, force: Boolean = false): Update? = withContext(Dispatchers.IO) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val now = System.currentTimeMillis()
-        if (!force) {
-            val last = prefs.getLong(KEY_LAST_CHECK, 0)
-            if (now - last < CHECK_INTERVAL_MS) return@withContext null
-        }
+        if (!force && now - prefs.getLong(KEY_LAST_CHECK, 0) < CHECK_INTERVAL_MS) return@withContext null
 
-        val latest = try {
-            fetchLatest()
-        } catch (t: Throwable) {
-            Log.w(TAG, "Update check failed: ${t.message}")
-            return@withContext null
-        }
-        // Record the attempt only on success so a flaky network retries next
-        // launch instead of going silent for 24h.
+        val latest = fetchLatest()
+        // Only successful checks count toward the hourly automatic limit.
         prefs.edit().putLong(KEY_LAST_CHECK, now).apply()
-        if (latest == null) return@withContext null
-
-        if (!isNewer(latest.tag, BuildConfig.VERSION_NAME)) return@withContext null
-        if (!force && prefs.getString(KEY_SKIPPED_TAG, null) == latest.tag) return@withContext null
-
-        latest
+        latest?.takeIf { isNewer(it.tag, BuildConfig.VERSION_NAME) &&
+            (force || it.tag != prefs.getString(KEY_SKIPPED_TAG, null)) }
     }
 
     fun skipVersion(context: Context, tag: String) {
@@ -68,72 +50,53 @@ object UpdateChecker {
     private fun fetchLatest(): Update? {
         val conn = (URL(RELEASES_API + "?per_page=10").openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
+            useCaches = false
             setRequestProperty("Accept", "application/vnd.github+json")
             connectTimeout = 8000
             readTimeout = 8000
         }
         try {
-            if (conn.responseCode != 200) {
-                Log.w(TAG, "GitHub API returned ${conn.responseCode}")
-                return null
-            }
+            val status = conn.responseCode
+            kotlin.check(status == 200) { "GitHub HTTP $status" }
             val body = conn.inputStream.bufferedReader().use { it.readText() }
-            val arr = org.json.JSONArray(body)
-            // Model asset releases are not app updates. Select the highest
-            // version with an APK, regardless of publication order.
-            var newest: Update? = null
-            for (i in 0 until arr.length()) {
-                val rel = arr.getJSONObject(i)
-                if (rel.optBoolean("draft", false) || rel.optBoolean("prerelease", false)) continue
-                val candidate = rel.toUpdate()
-                if (parse(candidate.tag) == null || candidate.apkUrl == null) continue
-                if (newest == null || isNewer(candidate.tag, newest.tag)) newest = candidate
-            }
-            return newest
+            return latestRelease(body, android.os.Build.SUPPORTED_ABIS)
         } finally {
             conn.disconnect()
         }
     }
 
-    private fun JSONObject.toUpdate(): Update {
-        val tag = optString("tag_name")
-        val assets = optJSONArray("assets")
-        val abis = android.os.Build.SUPPORTED_ABIS
-        var apkUrl: String? = null
-        var apkSha256: String? = null
-        if (assets != null) {
-            // Prefer the asset whose name contains this device's top ABI;
-            // only a universal APK can be used as a fallback.
-            var universal: String? = null
-            outer@ for (abi in abis) {
-                for (j in 0 until assets.length()) {
-                    val a = assets.getJSONObject(j)
-                    val name = a.optString("name")
-                    if (!name.endsWith(".apk")) continue
-                    val dl = a.optString("browser_download_url")
-                    if (name.contains("universal")) universal = dl
-                    if (name.contains(abi)) {
-                        apkUrl = dl
-                        apkSha256 = a.optString("digest").removePrefix("sha256:").takeIf { it.length == 64 }
-                        break@outer
-                    }
-                }
-            }
-            if (apkUrl == null) {
-                apkUrl = universal
-                for (j in 0 until assets.length()) {
-                    val a = assets.getJSONObject(j)
-                    if (a.optString("browser_download_url") == apkUrl) {
-                        apkSha256 = a.optString("digest").removePrefix("sha256:").takeIf { it.length == 64 }
-                        break
-                    }
-                }
-            }
+    internal fun latestRelease(body: String, abis: Array<String>): Update? {
+        val arr = org.json.JSONArray(body)
+        var newest: Update? = null
+        for (i in 0 until arr.length()) {
+            val rel = arr.getJSONObject(i)
+            if (rel.optBoolean("draft", false) || rel.optBoolean("prerelease", false)) continue
+            val tag = rel.getString("tag_name")
+            if (parse(tag) == null) continue
+            val candidate = rel.toUpdate(abis)
+            if (candidate.apkUrl == null) continue
+            if (newest == null || isNewer(candidate.tag, newest.tag)) newest = candidate
         }
+        return newest
+    }
+
+    private fun JSONObject.toUpdate(abis: Array<String>): Update {
+        val tag = getString("tag_name")
+        val assets = getJSONArray("assets")
+        val apks = (0 until assets.length()).map { assets.getJSONObject(it) }
+            .filter { it.getString("name").endsWith(".apk") }
+        val selected = (abis.asList() + "universal").firstNotNullOfOrNull { abi ->
+            apks.firstOrNull { it.getString("name").contains(abi) && !(abi == "x86" && it.getString("name").contains("x86_64")) }
+        }
+        val apkUrl = selected?.getString("browser_download_url")?.also {
+            kotlin.check(it.startsWith("https://github.com/$REPO/releases/download/", ignoreCase = true))
+        }
+        val apkSha256 = selected?.optString("digest")?.removePrefix("sha256:")
+            ?.takeIf { it.matches(Regex("[a-fA-F0-9]{64}")) }
         return Update(
             tag = tag,
             name = optString("name").ifEmpty { tag },
-            notes = optString("body"),
+            notes = if (isNull("body")) "" else optString("body").trim(),
             htmlUrl = optString("html_url"),
             apkUrl = apkUrl,
             apkSha256 = apkSha256,

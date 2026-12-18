@@ -19,12 +19,9 @@ import com.brahmadeo.supertonic.tts.books.cloud.CloudModelTrace
 import com.brahmadeo.supertonic.tts.books.cloud.CloudLayerCache
 import com.brahmadeo.supertonic.tts.books.cloud.CloudLibrarySettings
 import com.brahmadeo.supertonic.tts.llm.LlmConfig
-import com.brahmadeo.supertonic.tts.llm.LlmMode
 import com.brahmadeo.supertonic.tts.llm.LlmProviders
 import com.brahmadeo.supertonic.tts.llm.ThinkingPolicy
 import com.brahmadeo.supertonic.tts.llm.LlmSettings
-import com.brahmadeo.supertonic.tts.llm.cloudOrder
-import com.brahmadeo.supertonic.tts.llm.cloudReady
 import com.brahmadeo.supertonic.tts.llm.withCloudThinking
 import com.brahmadeo.supertonic.tts.utils.AssetManager
 import com.brahmadeo.supertonic.tts.utils.RussianNames
@@ -32,6 +29,7 @@ import com.brahmadeo.supertonic.tts.utils.SpeechPreparationCache
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import com.brahmadeo.supertonic.tts.llm.PromptOverrides
 import org.json.JSONObject
 import com.brahmadeo.supertonic.tts.llm.VoiceRoleProtocol
@@ -41,10 +39,43 @@ import java.io.File
 object BookPreparation {
     data class State(val running: Boolean = false, val stage: String = "", val done: Int = 0, val total: Int = 0,
                      val message: String = "", val bookId: Long? = null, val startedAt: Long = 0,
-                     /** When this stage (the current LLM request) began: the screen shows how long it is waiting. */
-                     val stageAt: Long = System.currentTimeMillis(),
+                     /** Начало этапа по часам телефона (elapsedRealtime), не время последнего запроса. */
+                     val stageAt: Long = 0,
                      /** Параллельная строка: звуки книги, которые считаются, пока идут запросы LLM. */
-                     val sounds: String = soundLine)
+                     val sounds: String = soundLine) {
+        internal fun timedAfter(previous: State, now: Long): State {
+            if (!running) return this
+            val same = previous.running && previous.startedAt == startedAt &&
+                (previous.stage == stage || stageKey(previous.stage) == stageKey(stage))
+            return copy(stageAt = if (same) previous.stageAt else now)
+        }
+
+        // Номер пакета, название раздела и номер ответа описывают работу внутри этапа.
+        private fun stageKey(label: String): String = when {
+            label.startsWith("Проверка обращений ") -> "Проверка обращений"
+            label.startsWith("LLM ") -> "LLM"
+            label.startsWith("Звуки событий: спектакль") -> "Звуки событий: спектакль"
+            label.startsWith("Загрузка модели персонажей:") -> "Загрузка модели персонажей"
+            label.startsWith("Русские голоса: установка ") -> "Русские голоса: установка"
+            else -> label.substringBefore(" · пакет ")
+        }
+    }
+
+    // И State(...), и copy(stage = ...) проходят через один таймер. Он живёт дольше экрана.
+    private class StageState {
+        private val flow = MutableStateFlow(State())
+        val readOnly = flow.asStateFlow()
+        var value: State
+            get() = flow.value
+            set(next) {
+                flow.update { previous -> next.timedAfter(previous, android.os.SystemClock.elapsedRealtime()) }
+            }
+        fun updateSounds(line: String) {
+            flow.update { if (it.running) it.copy(sounds = line) else it }
+        }
+        fun compareAndSet(previous: State, next: State): Boolean =
+            flow.compareAndSet(previous, next.timedAfter(previous, android.os.SystemClock.elapsedRealtime()))
+    }
     @Volatile private var soundLine = ""
 
     /** Звуки книги в изолированном процессе ":soundgen" (с запасным фолбэком в свой поток), пока основной поток
@@ -74,7 +105,7 @@ object BookPreparation {
                             soundLine = if (lastState.total > 0)
                                 "Фоновые звуки ${lastState.done} из ${lastState.total}${if (lastState.place.isNotEmpty()) ": ${lastState.place}" else ""}"
                             else "Фоновые звуки: ${lastState.place}"
-                            mutable.value = mutable.value.copy(sounds = soundLine)
+                            mutable.updateSounds(soundLine)
                         }
                         Thread.sleep(500)
                         lastState = com.brahmadeo.supertonic.tts.ambience.AmbienceGeneration.state.value
@@ -136,6 +167,8 @@ object BookPreparation {
                 ?: "по умолчанию"
             else -> if (enabled) effort ?: "вкл." else "выкл."
         }
+        internal fun primaryOnly() = Source(config, gemini, provider, listOf(provider))
+        internal fun searchOnly() = Source(config, false, "library", emptyList())
         fun withThinking(enabled: Boolean) = Source(config.withCloudThinking(enabled), gemini, provider, providers, trace)
         internal fun tracking(trace: CloudModelTrace) = Source(config, gemini, provider, providers, trace)
         internal fun answered(by: String? = provider) {
@@ -151,8 +184,8 @@ object BookPreparation {
     @Volatile private var stopReason = ""
     private fun stoppedMessage() = stopReason.ifEmpty { "Подготовка остановлена." } +
         " Готовые ответы сохранены. Можно запустить книгу снова."
-    private val mutable = MutableStateFlow(State())
-    val state = mutable.asStateFlow()
+    private val mutable = StageState()
+    val state = mutable.readOnly
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var job: Job? = null
     @Volatile private var cancellation: LlmProviders.CloudCancellation? = null
@@ -163,20 +196,12 @@ object BookPreparation {
         cm.isActiveNetworkMetered
     }.getOrDefault(true)
 
-    fun source(ctx: Context): Source {
+    fun source(ctx: Context, allowLibrary: Boolean = false): Source {
         val c = LlmSettings.load(ctx)
-        val ollama = c.ollamaModel.isNotBlank() && c.ollamaEndpoint.startsWith("https://") &&
-            (c.ollamaKey.isNotBlank() || !java.net.URL(c.ollamaEndpoint).host.equals("ollama.com", true))
-        val gemini = c.geminiKey.isNotBlank() && c.geminiModel.isNotBlank()
-        val available = mapOf("ollama" to ollama, "gemini" to gemini, "deepseek" to c.cloudReady("deepseek"), "apinex" to c.cloudReady("apinex"),
-            "tokenharbor" to c.cloudReady("tokenharbor"), "custom" to c.cloudReady("custom"))
-        // Gemma and «off» still prepare books with a cloud: the first one set up, in the AUTO order.
-        val order = if (c.mode in listOf(LlmMode.OFF, LlmMode.LOCAL)) c.copy(mode = LlmMode.AUTO).cloudOrder() else c.cloudOrder()
-        val chain = order.filter { available[it] == true }.ifEmpty { order }
-        if (CloudLibrarySettings.enabled(ctx) && !CloudContributionAccess.configured(c))
-            return Source(c, false, "library", emptyList())
+        val chain = BookCloudPolicy.providers(c)
         val provider = chain.firstOrNull()
-        require(provider != null) { "Настройте облако в настройках LLM: Ollama, Gemini, DeepSeek, APInex, TokenHarbor или свой сервер" }
+        if (provider == null && allowLibrary) return Source(c, false, "library", emptyList())
+        require(provider != null) { "Не настроена модель LLM для подготовки книги" }
         return Source(c.withCloudThinking(true), provider == "gemini", provider, chain)
     }
 
@@ -200,7 +225,7 @@ object BookPreparation {
         try {
             // A file:// URI may not travel in an intent's data (FileUriExposedException): a queued book goes as a path.
             ContextCompat.startForegroundService(ctx, Intent(ctx, BookPreparationService::class.java)
-                .apply { if (uri.scheme == "file") putExtra("queue_file", uri.path) else setData(uri) }.putExtra("thinking", source.thinking).putExtra("replies", replies).putExtra("replies_for", repliesFor).putExtra("smart", smart).putExtra("scenes", scenes).putExtra("text", text).putExtra("sounds", withSounds).putExtra("designed_voices", designedVoices))
+                .apply { if (uri.scheme == "file") putExtra("queue_file", uri.path) else setData(uri) }.putExtra("book_consent", BookCloudPolicy.consent(source)).putExtra("thinking", source.thinking).putExtra("replies", replies).putExtra("replies_for", repliesFor).putExtra("smart", smart).putExtra("scenes", scenes).putExtra("text", text).putExtra("sounds", withSounds).putExtra("designed_voices", designedVoices))
         } catch (t: Exception) {
             pendingSource = null; cancellation = null; mutable.value = State(message = "Не удалось запустить фоновую подготовку; откройте Skaz и повторите.")
             throw t
@@ -210,10 +235,10 @@ object BookPreparation {
 
     /** Called by the foreground service, also when Android redelivers its intent after process death. */
     @Synchronized internal fun execute(context: Context, uri: Uri, thinking: Boolean, replies: Boolean = true, repliesFor: Long = -1, smart: Boolean = false,
-                                       scenes: Boolean = false, text: Boolean = false, withSounds: Boolean = true, designedVoices: Boolean = false) {
+                                       scenes: Boolean = false, text: Boolean = false, withSounds: Boolean = true, designedVoices: Boolean = false, permission: String = "") {
         if (job != null) return
         val ctx = context.applicationContext
-        var source = pendingSource ?: try { source(ctx).withThinking(thinking) } catch (_: Exception) {
+        val source = pendingSource ?: try { BookCloudPolicy.resolve(source(ctx, allowLibrary = true).withThinking(thinking), permission) } catch (_: Exception) {
             mutable.value = State(message = "Проверьте настройки LLM и выберите книгу снова.")
             ctx.stopService(Intent(ctx, BookPreparationService::class.java)); return
         }
@@ -251,23 +276,17 @@ object BookPreparation {
                     val morph = com.brahmadeo.supertonic.tts.local.LocalRussianAssets.openTable(ctx, "book_morph_ru.tsv").useLines { BookMorph.load(it) }
                     val plan = BookPreparationPlan.create(epub, names, morph, { stage -> mutable.value = mutable.value.copy(stage = stage) }, cancel::check)
                     val cloudKey = if (CloudLibrarySettings.enabled(ctx) && repliesFor < 0) CloudBookCodec.fingerprint(plan) else null
-                    val llmConfigured = cloudKey != null && CloudContributionAccess.configured(source.config)
+                    val libraryOnly = source.provider == "library"
                     val localLayers = cloudKey?.let { runCatching { CloudLayerCache.of(ctx).load(it) }.getOrNull() }
-                    fun restoreLocal(libraryOnly: Boolean): String? = localLayers?.let {
-                        runCatching { CloudBookSync.restore(plan, it, replies, scenes, text, smart, libraryOnly) }.getOrNull()
+                    val preferredLocal = localLayers?.let {
+                        runCatching { CloudBookSync.restore(plan, it, replies, scenes, text, smart, libraryOnly = false) }.getOrNull()
                     }
-                    val preferredLocal = restoreLocal(!llmConfigured)
+                    var lookupFailed = false
                     val lookup = if (cloudKey != null && preferredLocal == null) {
                         mutable.value = mutable.value.copy(stage = "Поиск готовой разметки в Skaz Cloud")
-                        runCatching { CloudBookSync.lookup(ctx, cloudKey) }.getOrNull()
+                        runCatching { CloudBookSync.lookup(ctx, cloudKey) }.onFailure { lookupFailed = true }.getOrNull()
                     } else null
                     cancel.check()
-                    val verified = if (llmConfigured && (preferredLocal == null || designedVoices || (scenes && withSounds))) {
-                        mutable.value = mutable.value.copy(stage = "Проверка доступа к облачной LLM")
-                        CloudContributionAccess.provider(source.config, cancel)
-                    } else null
-                    val libraryOnly = cloudKey != null && verified == null
-                    if (verified != null) source = Source(source.config, verified == "gemini", verified, listOf(verified))
                     // Reuse only validated answers to identical requests for the same book, not provider-specific
                     // stress/summary results. Unknown model provenance prevents attribution of cached answers.
                     // No credentials in it.
@@ -279,14 +298,18 @@ object BookPreparation {
                     // Срок кэша считается от последнего использования: книга, которую готовят, не устаревает.
                     folder.setLastModified(System.currentTimeMillis())
                     if (repliesFor >= 0) {
+                        if (libraryOnly) {
+                            mutable.value = State(message = "Настройки LLM изменились. Подтвердите разметку реплик заново.")
+                            return@run
+                        }
                         markExisting(ctx, plan, repliesFor, folder, source, cancel, startedAt)
                         return@run
                     }
                     if (cloudKey != null) {
-                        val localResult = preferredLocal ?: if (libraryOnly && llmConfigured) restoreLocal(true) else null
+                        val localResult = preferredLocal
                         val cached = localResult ?: lookup?.let {
                             mutable.value = mutable.value.copy(stage = "Загрузка готовой разметки из Skaz Cloud")
-                            runCatching { CloudBookSync.online(ctx, plan, it, replies, scenes, text, smart, libraryOnly) }.getOrNull()
+                            runCatching { CloudBookSync.online(ctx, plan, it, replies, scenes, text, smart, libraryOnly = false) }.onFailure { lookupFailed = true }.getOrNull()
                         }
                         cancel.check()
                         if (cached != null) {
@@ -310,7 +333,7 @@ object BookPreparation {
                                 val id = BookLibrary.import(ctx, ready)
                                 CloudLibrarySettings.rememberFingerprint(ctx, id, plan.fileSha, cloudKey)
                                 BookLibrary.export(ctx, id)?.let { CloudLibrarySettings.rememberDownload(ctx, id, it) }
-                                if (localResult == null) CloudLibrarySettings.checked(ctx, id, !libraryOnly)
+                                if (localResult == null) CloudLibrarySettings.checked(ctx, id, false)
                                 if (designedVoices && !libraryOnly) BookVoices.setPackEnabled(ctx, id, true)
                                 BookMatcher.forgetAll(); BookVoices.clear(); SpeechPreparationCache.clear()
                                 val origin = if (localResult == null) "общей базы Skaz" else "локального кэша Skaz"
@@ -320,11 +343,20 @@ object BookPreparation {
                         }
                     }
                     if (libraryOnly) {
-                        mutable.value = State(message = "Готовой разметки нет или общая база недоступна. Для подготовки и обмена нужен рабочий ключ платной облачной LLM.")
+                        cancel.check()
+                        val reason = BookCloudPolicy.missingMessage(cloudKey != null, lookupFailed,
+                            BookCloudPolicy.providers(source.config).isNotEmpty())
+                        stopped = true
+                        paused = BookQueue.pause(ctx, uri, temp, replies, smart, scenes, text, thinking,
+                            reason, designedVoices, withSounds, permission = "", manual = true)
+                        mutable.value = State(message = "$reason Текст не отправлен. Книга в очереди.")
                         return@run
                     }
+                    val share = cloudKey != null && CloudLibrarySettings.sharing(ctx)
+                    val lookupNote = if (cloudKey == null) "" else if (lookupFailed)
+                        "База Skaz недоступна. " else "В базе нет подходящей разметки. "
                     val traces = mutableMapOf<String, CloudModelTrace>()
-                    fun track(layer: String) = if (verified == null) source else
+                    fun track(layer: String) = if (!share) source else
                         source.tracking(traces.getOrPut(layer) { CloudModelTrace() })
                     val total = plan.requests.size
                     mutable.value = State(true, "LLM", 0, total, startedAt = startedAt)
@@ -527,16 +559,27 @@ object BookPreparation {
                                 soundsNote } ?: "") +
                             "Откройте исходную книгу в читалке — Skaz узнает её по тексту.", bookId = id)
                     }
-                    val sent = if (CloudLibrarySettings.enabled(ctx)) {
+                    var shareNote = ""
+                    val sent = if (share && CloudLibrarySettings.sharing(ctx)) {
                         mutable.value = mutable.value.copy(stage = "Обмен разметкой с Skaz Cloud")
                         val sources = buildMap<String, CloudLayerSource> {
                             for ((layer, trace) in traces) trace.result("skaz-book-$layer-v1")?.let { put(layer, it) }
                         }
-                        runCatching { CloudBookSync.publish(ctx, plan, json, lookup, modelSources = sources, check = cancel::check) }
-                            .onFailure { Log.i("SkazCloud", "Синхронизация отложена: ${it.javaClass.simpleName}") }.getOrNull()
+                        if (!CloudContributionAccess.configured(source.config)) {
+                            shareNote = " Для публикации нужен доступ DeepSeek или Ollama Cloud."
+                            null
+                        } else runCatching {
+                            if (CloudContributionAccess.provider(source.config, cancel) == null) {
+                                shareNote = " Не удалось подтвердить доступ для публикации."
+                                null
+                            } else CloudBookSync.publish(ctx, plan, json, lookup, modelSources = sources, check = cancel::check)
+                        }.onFailure { shareNote = " Не удалось синхронизировать разметку с базой Skaz." }.getOrNull()
                     } else null
                     if (sent != null) completed.bookId?.let { CloudLibrarySettings.checked(ctx, it, true) }
-                    mutable.value = if (sent == null) completed else completed.copy(message = completed.message + " Разметка отправлена в Skaz Cloud.")
+                    mutable.value = completed.copy(message = lookupNote + completed.message + when {
+                        sent != null -> " Разметка отправлена в Skaz Cloud."
+                        else -> shareNote
+                    })
                 }
             } catch (p: CloudPause) {
                 // Звукам облако не нужно: даём им доделаться, а не обрываем вместе с паузой LLM.
@@ -548,7 +591,7 @@ object BookPreparation {
                 } else {
                     // Книга не падает: копия файла и параметры уходят в очередь как «на паузе», ответы LLM уже в кэше.
                     // Разметка реплик уже готовой книги не ставится в очередь: её просто запускают снова.
-                    paused = if (repliesFor >= 0) null else runCatching { BookQueue.pause(ctx, uri, temp, replies, smart, scenes, text, thinking, p.reason, designedVoices, withSounds) }
+                    paused = if (repliesFor >= 0) null else runCatching { BookQueue.pause(ctx, uri, temp, replies, smart, scenes, text, thinking, p.reason, designedVoices, withSounds, permission = BookCloudPolicy.consent(source)) }
                         .onFailure { report(ctx, it) }.getOrNull()
                     // Stop may arrive while pause() copies an entire book to the queue.
                     synchronized(cancel) {
@@ -583,7 +626,8 @@ object BookPreparation {
                     job = null; cancellation = null
                 }
                 val queueUri = paused?.let { Uri.fromFile(it.file) } ?: uri
-                BookQueue.finished(ctx, queueUri, mutable.value.bookId != null, paused = paused != null, stopped = stopped)
+                BookQueue.finished(ctx, queueUri, mutable.value.bookId != null, paused = paused != null, stopped = stopped,
+                    waitingForApproval = paused?.needsApproval?.isNotEmpty() == true && !cancel.isCancelled)
             }
         }.also { it.start() }
     }
@@ -864,7 +908,7 @@ object BookPreparation {
                 downloadMusic = com.brahmadeo.supertonic.tts.ambience.AmbienceModel.ready(ctx),
                 progress = { done, all, place ->
                     soundLine = "Фоновые звуки $done из $all${if (place.isNotEmpty()) ": $place" else ""}"
-                    mutable.value = mutable.value.copy(sounds = soundLine) },
+                    mutable.updateSounds(soundLine) },
                 cancelled = stop)
             com.brahmadeo.supertonic.tts.ambience.NpuNightJob.schedule(ctx)
             com.brahmadeo.supertonic.tts.ambience.AmbienceBook.summary(ctx, pkg.contentSha256, pkg.scenes) +

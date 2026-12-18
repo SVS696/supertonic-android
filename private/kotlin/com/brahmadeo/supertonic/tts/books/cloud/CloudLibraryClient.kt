@@ -11,6 +11,7 @@ import java.util.zip.GZIPOutputStream
 import java.util.zip.Deflater
 
 internal class CloudLibraryClient(private val token: String, private val signer: CloudDeviceSigner = CloudDeviceSigner.standard,
+                                  private val canPublish: () -> Boolean = { false },
                                   private val allowed: () -> Boolean) {
     companion object {
         const val ORIGIN = "https://skaz-cloud.davnozdu.workers.dev"
@@ -159,6 +160,7 @@ internal class CloudLibraryClient(private val token: String, private val signer:
                      body: ByteArray? = null, limit: Int = 16 * 1024,
                      onHeaders: (HttpURLConnection) -> Unit = {}): ByteArray {
         check(allowed()) { "Облачная база отключена" }
+        if (method == "PUT" && path.startsWith("/v1/books/")) check(canPublish()) { "Обмен разметкой отключён" }
         if (backoffRemainingMs() > 0) throw Failure(429)
         val connection = (URL(ORIGIN + path).openConnection() as HttpURLConnection).apply {
             requestMethod = method

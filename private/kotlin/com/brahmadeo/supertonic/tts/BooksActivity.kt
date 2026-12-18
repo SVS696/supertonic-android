@@ -24,6 +24,8 @@ import com.brahmadeo.supertonic.tts.books.BookVoices
 import com.brahmadeo.supertonic.tts.books.BookVoiceRef
 import com.brahmadeo.supertonic.tts.books.BookVoiceCatalog
 import com.brahmadeo.supertonic.tts.books.prepare.BookPreparation
+import com.brahmadeo.supertonic.tts.books.prepare.BookQueue
+import com.brahmadeo.supertonic.tts.books.prepare.BookCloudPolicy
 import com.brahmadeo.supertonic.tts.books.prepare.PreparationGuard
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardType
@@ -43,6 +45,11 @@ import java.io.File
 
 /** Prepared books (`.mytts-book`): import, list, share, delete; shows which book reading recognised. */
 class BooksActivity : ComponentActivity() {
+    private var resumeRevision by mutableIntStateOf(0)
+    override fun onResume() {
+        super.onResume()
+        resumeRevision++
+    }
     private lateinit var voicePreview: VoicePreview
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -70,6 +77,7 @@ class BooksActivity : ComponentActivity() {
                     }
                 }
                 var cloudEnabled by remember { mutableStateOf(CloudLibrarySettings.enabled(this@BooksActivity)) }
+                var sharing by remember { mutableStateOf(CloudLibrarySettings.sharing(this@BooksActivity)) }
                 var cloudMessage by remember { mutableStateOf("") }
                 val prepPrefs = remember { getSharedPreferences("book_preparation", MODE_PRIVATE) }
                 var designedVoices by remember { mutableStateOf(prepPrefs.getBoolean("designed_voices", true)) }
@@ -128,16 +136,29 @@ class BooksActivity : ComponentActivity() {
                     com.brahmadeo.supertonic.tts.books.prepare.BookResumeJob.schedule(this@BooksActivity)
                     prepCacheBytes = com.brahmadeo.supertonic.tts.books.prepare.BookPreparation.cacheBytes(this@BooksActivity)
                 } }
-                val queuePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-                    if (uris.isNotEmpty()) scope.launch {
-                        var added = 0; var failed = 0
-                        withContext(Dispatchers.IO) { for (u in uris) runCatching {
-                            com.brahmadeo.supertonic.tts.books.prepare.BookQueue.add(this@BooksActivity, u, repliesOn, smartOn, scenesOn, thinking, textOn, designedVoices, soundsOn)
-                        }.onSuccess { added++ }.onFailure { failed++ } }
-                        message = "В очередь добавлено книг: $added" + (if (failed > 0) ", не удалось: $failed" else "") +
-                            ". Подготовка — ночью (00:00–06:00), когда телефон заряжается и не используется."
-                        allowBackground()
+                var pendingSource by remember { mutableStateOf<BookPreparation.Source?>(null) }
+                var pendingUris by remember { mutableStateOf(emptyList<Uri>()) }
+                var pendingEntry by remember { mutableStateOf<BookQueue.Entry?>(null) }
+                var enqueue by remember { mutableStateOf(false) }
+                fun choose(uris: List<Uri>, batch: Boolean, entry: BookQueue.Entry? = null) {
+                    if (uris.isEmpty()) return
+                    scope.launch {
+                        val source = withContext(Dispatchers.IO) {
+                            runCatching { BookPreparation.source(this@BooksActivity, allowLibrary = cloudEnabled)
+                                .withThinking(entry?.thinking ?: thinking) }.getOrNull()
+                        }
+                        if (source == null) {
+                            message = "Не выбрана модель. Откройте настройки LLM или включите поиск в базе Skaz."
+                        } else {
+                            pendingUris = uris
+                            pendingEntry = entry
+                            enqueue = batch
+                            pendingSource = source
+                        }
                     }
+                }
+                val queuePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) {
+                    choose(it, true)
                 }
                 val ambience by com.brahmadeo.supertonic.tts.ambience.AmbienceGeneration.state.collectAsState()
                 var extractBook by remember { mutableStateOf<BookLibrary.Entry?>(null) }
@@ -165,21 +186,32 @@ class BooksActivity : ComponentActivity() {
                     }
                 }
                 var repliesBook by remember { mutableStateOf<Long?>(null) }
+                var pendingReplies by remember { mutableStateOf<Triple<Uri, Long, BookPreparation.Source>?>(null) }
                 val repliesPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
                     val id = repliesBook; repliesBook = null
                     if (uri != null && id != null) scope.launch {
                         try {
                             val source = withContext(Dispatchers.IO) { BookPreparation.source(this@BooksActivity) }
-                            if (!BookPreparation.start(this@BooksActivity, uri, source, replies = true, repliesFor = id)) message = "Подготовка другой книги уже идёт."
-                            else allowBackground()
+                            pendingReplies = Triple(uri, id, source.primaryOnly())
                         } catch (_: Exception) { message = "Для разметки реплик настройте облачную модель и ключ в настройках LLM." }
                     }
                 }
+                pendingReplies?.let { (uri, id, source) ->
+                    AlertDialog(onDismissRequest = { pendingReplies = null },
+                        title = { Text("Разметить реплики") },
+                        text = { Text("Модель ${source.label} получит абзацы с диалогами и контекст из книги. Эта команда не ищет готовую разметку в базе Skaz.") },
+                        confirmButton = { TextButton(enabled = !preparation.running, onClick = {
+                            pendingReplies = null
+                            try {
+                                if (BookPreparation.start(this@BooksActivity, uri, source, replies = true, repliesFor = id)) allowBackground()
+                                else message = "Подготовка другой книги уже идёт."
+                            } catch (_: Exception) { message = "Не удалось запустить разметку реплик." }
+                        }) { Text("Разметить через LLM") } },
+                        dismissButton = { TextButton(onClick = { pendingReplies = null }) { Text("Отмена") } })
+                }
                 var sourceLabel by remember { mutableStateOf("") }
-                var pendingUri by remember { mutableStateOf<Uri?>(null) }
-                var pendingSource by remember { mutableStateOf<BookPreparation.Source?>(null) }
                 suspend fun reload() { books = withContext(Dispatchers.IO) { BookLibrary.list(this@BooksActivity) } }
-                LaunchedEffect(cloudEnabled, preparation.running) {
+                LaunchedEffect(cloudEnabled, sharing, preparation.running) {
                     if (cloudEnabled && !preparation.running) {
                         do {
                             cloudMessage = withContext(Dispatchers.IO) {
@@ -194,44 +226,75 @@ class BooksActivity : ComponentActivity() {
                     } else if (!cloudEnabled) cloudMessage = ""
                 }
                 LaunchedEffect(preparation.bookId) { reload() }
-                LaunchedEffect(Unit) {
-                    sourceLabel = withContext(Dispatchers.IO) { runCatching { BookPreparation.source(this@BooksActivity).label }
-                        .getOrDefault("Облако не настроено — откройте настройки LLM") }
-                }
-                val epubPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-                    if (uri != null) scope.launch {
-                        try {
-                            pendingSource = withContext(Dispatchers.IO) { BookPreparation.source(this@BooksActivity).withThinking(thinking) }
-                            sourceLabel = pendingSource!!.label
-                            pendingUri = uri
-                        } catch (_: Exception) { message = "Для подготовки книги настройте облачную модель и ключ в настройках LLM." }
+                LaunchedEffect(resumeRevision, cloudEnabled) {
+                    sourceLabel = withContext(Dispatchers.IO) {
+                        runCatching { "Модель для подготовки: " + BookPreparation.source(this@BooksActivity).label }
+                            .getOrDefault(if (cloudEnabled) "LLM не настроена. Доступен поиск готовой разметки."
+                                else "Выберите модель в настройках LLM.")
                     }
                 }
-                if (pendingUri != null && pendingSource != null) AlertDialog(
-                    onDismissRequest = { pendingUri = null; pendingSource = null },
-                    title = { Text("Подготовить книгу") },
-                    text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        if (pendingSource!!.provider == "library") {
-                            Text("Skaz проверит общую базу. Если разметка есть, для этой книги можно воспользоваться ею без ключа LLM.")
-                        } else Text("${pendingSource!!.label}\n\nВ облако уйдёт список кандидатов с короткими примерами, а не вся книга. " +
-                        pendingSource!!.let { source ->
-                            "Рассуждение для состава: ${source.reasoningFor(source.provider, source.thinking)}. " +
-                                if (repliesOn || scenesOn) "Для сцен и реплик: ${source.reasoningFor(source.provider, false)}. " else ""
-                        } +
-                        (if (repliesOn) "Затем реплики будут размечены по голосам (абзацы с речью уходят в облако). " else "") +
-                        (if (smartOn) "Умная книга: текст каждого раздела уйдёт в облако для краткого содержания, текст книги сохранится в файле. " else "") +
-                        (if (scenesOn) "Локации: весь текст книги уйдёт в облако по частям. Режим «Спектакль» повторно отправляет сцены для поиска и проверки звуков. " else "") +
-                        "Подготовка может занять 10–15 минут и продолжится при выключенном экране.")
-                        if (scenesOn) MemoryNote(this@BooksActivity)
-                    } },
-                    confirmButton = { TextButton(onClick = {
-                        val uri = pendingUri!!; val source = pendingSource!!
-                        pendingUri = null; pendingSource = null
-                        try { if (!BookPreparation.start(this@BooksActivity, uri, source, replies = repliesOn, smart = smartOn, scenes = scenesOn, text = textOn, withSounds = soundsOn, designedVoices = designedVoices)) message = "Подготовка другой книги уже идёт." else allowBackground() }
-                        catch (e: Exception) { message = e.message ?: "Не удалось запустить подготовку. Выберите книгу снова." }
-                    }) { Text("Подготовить") } },
-                    dismissButton = { TextButton(onClick = { pendingUri = null; pendingSource = null }) { Text("Отмена") } }
-                )
+                val epubPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+                    if (uri != null) choose(listOf(uri), false)
+                }
+                pendingSource?.let { selected ->
+                    val entry = pendingEntry
+                    val uris = pendingUris
+                    val canGenerate = selected.provider != "library"
+                    var useLlm by remember(selected) { mutableStateOf(!cloudEnabled || (entry != null && canGenerate)) }
+                    AlertDialog(
+                        onDismissRequest = { pendingSource = null },
+                        title = { Text(if (enqueue) "В очередь: ${uris.size}" else "Подготовить книгу") },
+                        text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            if (entry != null) Text(entry.name)
+                            if (cloudEnabled) {
+                                Text("Сначала Skaz ищет готовую разметку по отпечатку книги. При совпадении запросы к LLM для разметки не нужны.")
+                                if (canGenerate) BookToggle("Если разметки нет или база недоступна, подготовить через LLM", useLlm) { useLlm = it }
+                            }
+                            if (canGenerate && useLlm) {
+                                Text(selected.label, style = MaterialTheme.typography.titleSmall)
+                                Text("Модель получит список имён и примеры из книги. " +
+                                    (if (entry?.replies ?: repliesOn) "Для реплик — абзацы с диалогами. " else "") +
+                                    (if (entry?.scenes ?: scenesOn) "Для сцен — весь текст по частям. «Спектакль» повторно проверяет сцены. " else "") +
+                                    (if (entry?.smart ?: smartOn) "Для кратких содержаний — текст каждого раздела. " else "") +
+                                    (if (entry?.text ?: textOn) "Для подготовки текста — до всей книги по частям. " else "") +
+                                    "Рассуждение для состава: ${selected.reasoningFor(selected.provider, selected.thinking)}.")
+                                if (!cloudEnabled && !enqueue && entry == null && selected.providers.size > 1)
+                                    Text("Резервные модели: " + selected.providers.drop(1).joinToString { selected.labelFor(it) })
+                            } else Text("Только поиск. Если готовой разметки нет, книга останется в очереди. Без подтверждения текст не уйдёт в LLM.")
+                            if (entry?.scenes ?: scenesOn) MemoryNote(this@BooksActivity)
+                        } },
+                        confirmButton = { TextButton(enabled = !preparation.running, onClick = {
+                            val source = when {
+                                !useLlm || !canGenerate -> selected.searchOnly()
+                                cloudEnabled || enqueue || entry != null -> selected.primaryOnly()
+                                else -> selected
+                            }
+                            pendingSource = null
+                            if (enqueue) {
+                                val replies = repliesOn; val smart = smartOn; val scenes = scenesOn
+                                val think = thinking; val text = textOn; val voices = designedVoices; val sounds = soundsOn
+                                val permission = BookCloudPolicy.consent(source)
+                                busy = true
+                                scope.launch {
+                                    val added = withContext(Dispatchers.IO) { uris.count { u ->
+                                        runCatching { BookQueue.add(this@BooksActivity, u, replies, smart, scenes,
+                                            think, text, voices, sounds, permission) }.isSuccess
+                                    } }
+                                    busy = false
+                                    message = "В очередь добавлено книг: $added из ${uris.size}. Подготовка ночью на зарядке."
+                                    if (added > 0) allowBackground()
+                                }
+                            } else try {
+                                val started = if (entry != null) BookQueue.confirm(this@BooksActivity, entry, source)
+                                    else BookPreparation.start(this@BooksActivity, uris.first(), source,
+                                        replies = repliesOn, smart = smartOn, scenes = scenesOn, text = textOn,
+                                        withSounds = soundsOn, designedVoices = designedVoices)
+                                if (started) allowBackground() else message = "Не удалось начать. Проверьте очередь."
+                            } catch (e: Exception) { message = "Не удалось запустить подготовку. Выберите книгу снова." }
+                        }) { Text(if (enqueue) "Добавить" else if (useLlm && canGenerate) "Подготовить" else "Только поиск") } },
+                        dismissButton = { TextButton(onClick = { pendingSource = null }) { Text("Отмена") } }
+                    )
+                }
                 val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
                     if (uri != null) {
                         busy = true; message = "Загрузка книги…"
@@ -258,15 +321,19 @@ class BooksActivity : ComponentActivity() {
                         ElevatedCard(Modifier.fillMaxWidth()) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Text("Подготовить книгу", style = MaterialTheme.typography.titleLarge)
-                                BookToggle("Использовать и улучшать облачную базу", cloudEnabled) {
+                                BookToggle("Искать готовую разметку в базе Skaz", cloudEnabled) {
                                     CloudLibrarySettings.setEnabled(this@BooksActivity, it)
                                     cloudEnabled = it
+                                    if (!it) sharing = false
                                 }
-                                Text("Включая этот тумблер, вы соглашаетесь участвовать в обмене метаданными с сообществом Skaz. " +
-                                    "Без ключа DeepSeek или Ollama Cloud доступна только готовая разметка. Для подготовки через Gemini или свой сервер выключите этот режим. С подтверждённым ключом Skaz также " +
-                                    "делится разметкой и проверяет варианты на телефоне. Проверка ключа может расходовать токены. " +
-                                    "Исходный текст и аудио в базу не отправляются.",
-                                    style = MaterialTheme.typography.bodySmall)
+                                if (cloudEnabled) {
+                                    Text("Для поиска ключ LLM не нужен. При выборе файла можно разрешить подготовку через свою модель, если готового варианта нет.", style = MaterialTheme.typography.bodySmall)
+                                    BookToggle("Делиться разметкой с сообществом", sharing) {
+                                        CloudLibrarySettings.setSharing(this@BooksActivity, it)
+                                        sharing = it
+                                    }
+                                    Text("Обмен включает отправку и проверку разметки, в том числе ранее подготовленных книг. Только для публикации нужен подтверждённый ключ DeepSeek или Ollama Cloud. Проверка может расходовать токены.", style = MaterialTheme.typography.bodySmall)
+                                }
                                 if (cloudMessage.isNotBlank()) Text(cloudMessage, style = MaterialTheme.typography.bodySmall)
                                 Text("EPUB · FB2 · FB2.ZIP", style = MaterialTheme.typography.bodySmall)
                                 Text("Выберите EPUB или FB2 — Skaz найдёт персонажей и подготовит файл голосов для чтения.")
@@ -369,7 +436,7 @@ class BooksActivity : ComponentActivity() {
                                 if (designedVoices && packDownloadMessage.startsWith("Не удалось")) TextButton(onClick = { packRetry++ }) { Text("Повторить загрузку пака") }
                                 Text("Персонажи получают голоса по полу и возрасту. Избранные ★ имеют приоритет внутри подходящей группы. " +
                                     "Пак скачивается одним архивом (~19 МБ); нужна установленная модель Shtorm. Выбор сохраняется с книгой.", style = MaterialTheme.typography.bodySmall)
-                                Text("Обработка может занять 10–15 минут. Продолжается в фоне и при выключенном экране. " +
+                                Text("Время зависит от объёма книги и выбранной модели. Продолжается в фоне и при выключенном экране. " +
                                     "Запросы к LLM выполняются строго по одному.", style = MaterialTheme.typography.bodySmall)
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                     Column(Modifier.weight(1f).padding(end = 12.dp)) {
@@ -385,10 +452,13 @@ class BooksActivity : ComponentActivity() {
                                 if (queue.isNotEmpty()) {
                                     Text("В очереди: ${queue.size}", style = MaterialTheme.typography.titleSmall)
                                     for (e in queue) Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                                        Text(e.name + (if (e.stopped) " · остановлено, запуск вручную" else if (e.paused) " · пауза: ${e.pausedReason}; продолжу в " +
+                                        Text(e.name + (if (e.needsApproval.isNotBlank()) " · ${e.needsApproval}" else if (e.stopped) " · остановлено, запуск вручную" else if (e.paused) " · пауза: ${e.pausedReason}; продолжу в " +
                                                 java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(e.resumeAt))
                                             else "") + (if (e.failures > 0) " · не удалось ${e.failures} раз" else ""), Modifier.weight(1f),
                                             style = MaterialTheme.typography.bodySmall)
+                                        if (e.needsApproval.isNotEmpty() && !preparation.running) TextButton(onClick = {
+                                            choose(listOf(Uri.fromFile(e.file)), false, e)
+                                        }) { Text("Подготовить…") }
                                         if (e.paused && !preparation.running) TextButton(onClick = {
                                             if (!com.brahmadeo.supertonic.tts.books.prepare.BookQueue.resumePaused(this@BooksActivity, now = true))
                                                 message = "Не удалось продолжить: проверьте облачную LLM в настройках." else allowBackground()
@@ -396,7 +466,7 @@ class BooksActivity : ComponentActivity() {
                                         TextButton(onClick = { scope.launch { withContext(Dispatchers.IO) {
                                             com.brahmadeo.supertonic.tts.books.prepare.BookQueue.remove(this@BooksActivity, e.id) } } }) { Text("Убрать") }
                                     }
-                                    if (!preparation.running) OutlinedButton(onClick = {
+                                    if (!preparation.running && queue.any { it.canStart(true) }) OutlinedButton(onClick = {
                                         if (!com.brahmadeo.supertonic.tts.books.prepare.BookQueue.startAll(this@BooksActivity))
                                             message = "Не удалось начать: проверьте облачную LLM в настройках." else allowBackground()
                                     }) { Text("Подготовить очередь сейчас") }
@@ -727,12 +797,16 @@ class BooksActivity : ComponentActivity() {
     }
 
     @Composable private fun PreparationProgress(state: BookPreparation.State, elapsed: Long) {
+        val stageSeconds = remember(elapsed, state.stageAt) {
+            ((android.os.SystemClock.elapsedRealtime() - state.stageAt) / 1000).coerceAtLeast(0)
+        }
         val status by BookLive.status.collectAsState()
         val live = status?.takeUnless { state.stage.startsWith("Остановка") }
         val requests by BookPreparation.requests.collectAsState()
         ElevatedCard(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(state.stage, style = MaterialTheme.typography.titleMedium)
+                Text("На этапе: ${stageSeconds / 60} мин ${stageSeconds % 60} с", style = MaterialTheme.typography.bodySmall)
                 if (live != null) {
                     Text(live.phase, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleSmall)
                     if (live.total > 0) {
@@ -750,7 +824,8 @@ class BooksActivity : ComponentActivity() {
                     } else LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
                 if (state.total > 0 && (state.total > 1 || live == null)) {
-                    Text("Готово на этапе: ${state.done}/${state.total}", style = MaterialTheme.typography.bodySmall)
+                    val caption = if (state.stage.startsWith("Проверка обращений ")) "Готово пакетов обращения" else "Готово на этапе"
+                    Text("$caption: ${state.done}/${state.total}", style = MaterialTheme.typography.bodySmall)
                 }
                 if (requests.isNotBlank()) Text(requests, style = MaterialTheme.typography.bodySmall)
                 val usage = com.brahmadeo.supertonic.tts.llm.LlmProviders.bookUsage()

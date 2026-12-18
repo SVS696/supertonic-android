@@ -18,7 +18,15 @@ internal object CloudLibrarySettings {
     private fun prefs(context: Context) = context.getSharedPreferences("skaz_cloud_library", Context.MODE_PRIVATE)
 
     fun enabled(context: Context) = prefs(context).getBoolean("enabled", false)
-    fun setEnabled(context: Context, enabled: Boolean) { prefs(context).edit().putBoolean("enabled", enabled).apply() }
+    fun setEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean("enabled", enabled).apply {
+            if (!enabled) remove("share_markup")
+        }.apply()
+    }
+    fun sharing(context: Context) = enabled(context) && prefs(context).getBoolean("share_markup", false)
+    fun setSharing(context: Context, value: Boolean) {
+        prefs(context).edit().putBoolean("share_markup", enabled(context) && value).apply()
+    }
     fun shouldCheck(context: Context, id: Long, contributing: Boolean): Boolean =
         System.currentTimeMillis() - prefs(context).getLong("checked_${id}_$contributing", 0) >= DAY_MS
     fun checked(context: Context, id: Long, contributing: Boolean) {
@@ -76,7 +84,7 @@ internal object CloudLibrarySettings {
         val state = read(context)?.takeIf { it.optBoolean("signed") }
             ?: JSONObject().put("token", newToken()).put("signed", true).also { save(context, it) }
         val token = state.getString("token")
-        val client = CloudLibraryClient(token, allowed = allowed)
+        val client = CloudLibraryClient(token, canPublish = { sharing(context) }, allowed = allowed)
         val issued = state.optLong("issued")
         if (issued == 0L) {
             client.enroll()
@@ -87,7 +95,7 @@ internal object CloudLibrarySettings {
         val next = state.optString("pending").ifBlank {
             newToken().also { save(context, state.put("pending", it)) }
         }
-        val replacement = CloudLibraryClient(next, allowed = allowed)
+        val replacement = CloudLibraryClient(next, canPublish = { sharing(context) }, allowed = allowed)
         try {
             client.rotate(next)
         } catch (failure: CloudLibraryClient.Failure) {

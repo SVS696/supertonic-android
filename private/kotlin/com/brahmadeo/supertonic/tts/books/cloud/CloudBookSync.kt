@@ -75,13 +75,12 @@ internal object CloudBookSync {
         val state = lookup.record ?: return null
         val result = restore(plan, lookup.activeSegments, replies, scenes, text, smart, libraryOnly)
         if (result != null) runCatching { CloudLayerCache.of(ctx).save(lookup.key, plan.contentSha, lookup.activeSegments) }
-        else if (!libraryOnly) reviewCandidate(lookup, plan, state)
         return result
     }
 
     fun publish(ctx: Context, plan: BookPreparationPlan, json: String, previous: Lookup? = null,
                 modelSources: Map<String, CloudLayerSource> = emptyMap(), check: () -> Unit): String? {
-        if (CloudContributionAccess.provider(LlmSettings.load(ctx)) == null) return null
+        if (!CloudLibrarySettings.sharing(ctx) || CloudContributionAccess.provider(LlmSettings.load(ctx)) == null) return null
         val key = previous?.key ?: CloudBookCodec.fingerprint(plan)
         val cache = CloudLayerCache.of(ctx)
         val lookup = previous ?: lookup(ctx, key) ?: run {
@@ -141,7 +140,7 @@ internal object CloudBookSync {
 
     /** Existing prepared books can contribute when the original text is available to verify positions. */
     fun backfill(ctx: Context): String {
-        if (!backfillRunning.compareAndSet(false, true)) return ""
+        if (!CloudLibrarySettings.enabled(ctx) || !backfillRunning.compareAndSet(false, true)) return ""
         var checked = 0
         var filled = 0
         var sent = 0
@@ -151,8 +150,8 @@ internal object CloudBookSync {
             if (network?.isActiveNetworkMetered != false) return "Автообмен с библиотекой продолжится по Wi-Fi."
             val config = LlmSettings.load(ctx)
             val books = BookLibrary.list(ctx)
-            if (books.none { CloudLibrarySettings.shouldCheck(ctx, it.id, CloudContributionAccess.configured(config)) }) return ""
-            val contributing = CloudContributionAccess.provider(config) != null
+            if (books.none { CloudLibrarySettings.shouldCheck(ctx, it.id, CloudLibrarySettings.sharing(ctx) && CloudContributionAccess.configured(config)) }) return ""
+            val contributing = CloudLibrarySettings.sharing(ctx) && CloudContributionAccess.provider(config) != null
             val names by lazy { ctx.assets.open("names_ru.tsv").bufferedReader().useLines { RussianNames.load(it).keys } }
             val morph by lazy { LocalRussianAssets.openTable(ctx, "book_morph_ru.tsv").useLines { BookMorph.load(it) } }
             val cache = CloudLayerCache.of(ctx)
@@ -234,7 +233,7 @@ internal object CloudBookSync {
 
     fun probe() {
         val token = CloudLibrarySettings.newToken()
-        val client = CloudLibraryClient(token, CloudDeviceSigner("skaz-cloud-signing-probe")) { true }
+        val client = CloudLibraryClient(token, CloudDeviceSigner("skaz-cloud-signing-probe"), canPublish = { true }) { true }
         Log.i("SkazCloudProbe", "participantDigest=${CloudLibraryClient.sha(token.encodeToByteArray())}")
         client.enroll()
         check(CloudBookCodec.fingerprint(2, listOf(0 to "Ещё книга.\r\nГлава", 1 to "— Стой!")) ==

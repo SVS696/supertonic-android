@@ -49,7 +49,8 @@ class BookPreparationService : Service() {
         }
         BookPreparation.execute(this, uri, intent.getBooleanExtra("thinking", true), intent.getBooleanExtra("replies", true),
             intent.getLongExtra("replies_for", -1), intent.getBooleanExtra("smart", false), intent.getBooleanExtra("scenes", false),
-            intent.getBooleanExtra("text", false), intent.getBooleanExtra("sounds", true), intent.getBooleanExtra("designed_voices", false))
+            intent.getBooleanExtra("text", false), intent.getBooleanExtra("sounds", true), intent.getBooleanExtra("designed_voices", false),
+            intent.getStringExtra("book_consent").orEmpty())
         cancellation = BookPreparation.cancellationScope()
         if (limit == null) limit = scope.launch {
             val minutes = getSharedPreferences("book_preparation", MODE_PRIVATE)

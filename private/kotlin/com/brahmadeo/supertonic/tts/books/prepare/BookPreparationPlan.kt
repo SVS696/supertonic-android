@@ -77,7 +77,7 @@ data class BookPreparationPlan(val title: String, val author: String, val fileSh
             stage("Чтение книги")
             fun extractor() = NameCandidates(names, morph, check)
             var book = BookInput.read(file, check = check)
-            stage("Поиск кандидатов")
+            stage("Поиск имён в тексте (на телефоне)")
             var text = BookStructure.normalized(book)
             var found = extractor().run(text, false)
             val collection = BookStructure.collection(book, found)

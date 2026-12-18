@@ -85,9 +85,10 @@ class CastPipeline(
             val (_, ref) = target
             val portions = CastCheck.labelRequests(r, answer, ref, plan.collection)
             val all = mutableListOf<String>()
-            for (portion in portions) {
+            for ((part, portion) in portions.withIndex()) {
                 check()
-                stage("Проверка обращений $label · ${t + 1}/${targets.size}", i, plan.requests.size)
+                stage("Проверка обращений $label · обращение ${t + 1}/${targets.size} · пакет ${part + 1}/${portions.size}",
+                    part, portions.size)
                 val votesOf = { a: JSONObject -> CastCheck.labelVotes(a, portion.hi - portion.lo) }
                 val result = try { votesOf(ask(r.name + portion.suffix, portion.prompt, CastCheck.Kind.LABELS, LABEL_THINK) { votesOf(it) != null }) }
                     catch (e: java.util.concurrent.CancellationException) { throw e }

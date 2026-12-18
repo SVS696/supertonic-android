@@ -23,6 +23,8 @@ import androidx.lifecycle.withResumed
 import androidx.compose.runtime.LaunchedEffect
 import androidx.activity.viewModels
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Modifier
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.getValue
@@ -209,7 +211,7 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        // Once-a-day check. Download a newer signed release in the background,
+        // Hourly automatic check. Download a newer signed release in the background,
         // then let Android's package installer request its required consent.
         lifecycleScope.launch(Dispatchers.IO) {
             try {
@@ -472,32 +474,12 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
-                    viewModel.availableUpdate.value?.let { update ->
-                        androidx.compose.material3.AlertDialog(
-                            onDismissRequest = { viewModel.availableUpdate.value = null },
-                            title = { Text(getString(R.string.update_available_title)) },
-                            text = {
-                                Text(
-                                    getString(R.string.update_available_message, update.name, BuildConfig.VERSION_NAME)
-                                )
-                            },
-                            confirmButton = {
-                                TextButton(onClick = {
-                                    if (update.apkUrl != null && update.apkSha256 != null) {
-                                        downloadUpdate(update)
-                                    } else {
-                                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(update.htmlUrl)))
-                                    }
-                                    viewModel.availableUpdate.value = null
-                                }) { Text(getString(R.string.update_download_button)) }
-                            },
-                            dismissButton = {
-                                TextButton(onClick = {
-                                    com.brahmadeo.supertonic.tts.utils.UpdateChecker.skipVersion(this@MainActivity, update.tag)
-                                    viewModel.availableUpdate.value = null
-                                }) { Text(getString(R.string.update_skip_button)) }
-                            }
-                        )
+                    var showUpdates by remember { mutableStateOf(false) }
+                    if (showUpdates || viewModel.availableUpdate.value != null) {
+                        UpdatesDialog(viewModel.availableUpdate.value) {
+                            viewModel.availableUpdate.value = null
+                            showUpdates = false
+                        }
                     }
 
                     // Get localized placeholder and languages
@@ -651,6 +633,7 @@ class MainActivity : ComponentActivity() {
                         onLexiconClick = { startActivity(Intent(this, LexiconActivity::class.java)) },
                         onSettingsSectionClick = { startActivity(LlmSettingsActivity.intent(this, it)) },
                         onBackgroundMusicClick = { startActivity(Intent(this, BackgroundMusicActivity::class.java)) },
+                        onUpdatesClick = { showUpdates = true },
                         onDeviceCheckClick = { startActivity(Intent(this, DeviceCheckActivity::class.java)) },
                         onMultilingualClick = { startActivity(Intent(this, MultilingualActivity::class.java)) },
                         onBooksClick = { startActivity(Intent(this, BooksActivity::class.java)) },
@@ -695,11 +678,70 @@ class MainActivity : ComponentActivity() {
         // The author's voice may have been changed in the multi-voice settings: it is the main voice too.
         getSharedPreferences("SupertonicPrefs", MODE_PRIVATE).getString("selected_voice", null)?.let { viewModel.selectedVoiceFile.value = it }
         checkResumeState()
-        if (awaitingInstallPermission && android.os.Build.VERSION.SDK_INT >= 26 &&
-            packageManager.canRequestPackageInstalls()) {
+        if (awaitingInstallPermission && Build.VERSION.SDK_INT >= 26) {
             awaitingInstallPermission = false
-            pendingUpdateFile?.let { openPackageInstaller(it) }
+            if (packageManager.canRequestPackageInstalls()) {
+                pendingUpdateFile?.let { openPackageInstaller(it) }
+            } else {
+                pendingUpdateFile = null
+                updateDownloadStarted = false
+            }
         }
+    }
+
+    @androidx.compose.runtime.Composable
+    private fun UpdatesDialog(update: UpdateChecker.Update?, close: () -> Unit) {
+        val scope = rememberCoroutineScope()
+        var checking by remember { mutableStateOf(false) }
+        var result by remember { mutableStateOf("") }
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = close,
+            title = { Text("Обновления") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("Установлено: Skaz SVS ${BuildConfig.VERSION_NAME}")
+                    if (checking) {
+                        Text("Проверяю обновления…")
+                        androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth())
+                    } else if (update != null) {
+                        Text("Доступна версия ${update.tag.removePrefix("v")}", style = MaterialTheme.typography.titleMedium)
+                        Text(update.notes.ifBlank { "В описании выпуска нет списка изменений." })
+                        if (update.apkSha256 == null) {
+                            Text("Нет контрольной суммы SHA-256. Загрузка отключена.", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                    if (!checking && result.isNotEmpty()) Text(result)
+                }
+            },
+            confirmButton = {
+                if (update != null && update.apkSha256 != null) {
+                    TextButton(onClick = { close(); downloadUpdate(update) }) { Text(getString(R.string.update_download_button)) }
+                } else {
+                    TextButton(enabled = !checking, onClick = {
+                        checking = true
+                        scope.launch {
+                            try {
+                                val latest = UpdateChecker.check(applicationContext, force = true)
+                                viewModel.availableUpdate.value = latest
+                                result = if (latest == null) "Для этого устройства нет новых версий." else ""
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Log.w("MainActivity", "Manual update check failed", e)
+                                result = "Не удалось проверить обновления на GitHub. Проверьте подключение и повторите позже."
+                            } finally { checking = false }
+                        }
+                    }) { Text("Проверить обновления") }
+                }
+            },
+            dismissButton = {
+                if (update != null) {
+                    TextButton(onClick = { UpdateChecker.skipVersion(this, update.tag); close() }) {
+                        Text(getString(R.string.update_skip_button))
+                    }
+                } else TextButton(onClick = close) { Text("Закрыть") }
+            }
+        )
     }
 
     private fun downloadUpdate(update: UpdateChecker.Update) {

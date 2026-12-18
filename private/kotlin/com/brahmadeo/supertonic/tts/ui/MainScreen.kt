@@ -91,6 +91,7 @@ fun MainScreen(
     onSettingsSectionClick: (com.brahmadeo.supertonic.tts.LlmSettingsActivity.Section) -> Unit = {},
     onBackgroundMusicClick: () -> Unit = {},
     onDeviceCheckClick: () -> Unit = {},
+    onUpdatesClick: () -> Unit = {},
     onMultilingualClick: () -> Unit = {},
     onBooksClick: () -> Unit = {},
     onSmartBookClick: () -> Unit = {},
@@ -132,6 +133,8 @@ fun MainScreen(
                         expanded = showMenu,
                         onDismissRequest = { showMenu = false }
                     ) {
+                        DropdownMenuItem(text = { Text("Обновления") },
+                            onClick = { showMenu = false; onUpdatesClick() })
                         DropdownMenuItem(text = { Text("Проверить мой телефон") },
                             onClick = { showMenu = false; onDeviceCheckClick() })
                         DropdownMenuItem(text = { Text("Читать по ссылке") },
