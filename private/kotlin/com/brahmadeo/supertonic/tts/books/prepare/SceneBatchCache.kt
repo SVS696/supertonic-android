@@ -33,9 +33,13 @@ internal class SceneBatchCache(
 
     class Slot(val key: String, val file: File, val first: Int, val last: Int) {
         fun valid(raw: String): Boolean = runCatching {
-            val scenes = SceneMarking.scenes(raw)
-            scenes.length() > 0 && scenes.getJSONObject(0).getInt("from") == first &&
-                (0 until scenes.length()).all { scenes.getJSONObject(it).getInt("from") in first..last }
+            val scenes = SceneReply.document(raw).getJSONArray("scenes")
+            scenes.length() > 0 && (0 until scenes.length()).all { i ->
+                val row = scenes.getJSONObject(i)
+                val from = row.get("from").toString().toIntOrNull()
+                from != null && (if (i == 0) from == first else from in first..last) &&
+                    row.has("place") && row.has("sound")
+            }
         }.getOrDefault(false)
     }
 

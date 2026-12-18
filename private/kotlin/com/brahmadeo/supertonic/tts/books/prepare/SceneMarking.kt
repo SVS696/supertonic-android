@@ -348,7 +348,7 @@ internal object SceneMarking {
 
     fun events(raw: String): org.json.JSONArray = runCatching {
         val text = raw.trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
-        JSONObject(text.substring(text.indexOf('{'), text.lastIndexOf('}') + 1)).optJSONArray("events")
+        JSONObject(text.substring(text.indexOf('{'), text.lastIndexOf('}') + 1)).optJSONArray("events")?.let(SceneReply::repairEventKeys)
     }.getOrNull() ?: org.json.JSONArray()
 
     /** The scene list of an answer: {"scenes":[…]}, any object holding one array, or a bare array. */

@@ -51,6 +51,7 @@ internal class BookRequestStats(private val log: (String) -> Unit = {}) {
     fun failed(error: Throwable?) {
         val reason = when (error) {
             null -> "неполный или неверный JSON"
+            is SceneReply.Problem -> error.reason
             else -> Regex("^API (HTTP [0-9]{3})").find(error.message.orEmpty())?.groupValues?.get(1)
                 ?: error.javaClass.simpleName
         }

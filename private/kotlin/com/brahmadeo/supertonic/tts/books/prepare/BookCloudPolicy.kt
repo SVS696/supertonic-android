@@ -9,7 +9,14 @@ import com.brahmadeo.supertonic.tts.llm.cloudReady
 internal object BookCloudPolicy {
     const val SEARCH_ONLY = ""
     fun providers(c: LlmConfig): List<String> {
-        val order = if (c.mode in listOf(LlmMode.OFF, LlmMode.LOCAL)) c.copy(mode = LlmMode.AUTO).cloudOrder() else c.cloudOrder()
+        val order = when (c.mode) {
+            // These modes control live reading. Books keep their separate consent step.
+            LlmMode.OFF, LlmMode.LOCAL -> c.copy(mode = LlmMode.AUTO).cloudOrder()
+            LlmMode.AUTO -> c.cloudOrder()
+            // In manual mode cloudOrder starts with the selected provider, even if not configured.
+            // Restrict before filtering so a missing key cannot promote a paid backup.
+            else -> c.cloudOrder().take(1)
+        }
         return order.filter { provider ->
             if (provider == "ollama") {
                 val url = runCatching { java.net.URI(c.ollamaEndpoint) }.getOrNull()

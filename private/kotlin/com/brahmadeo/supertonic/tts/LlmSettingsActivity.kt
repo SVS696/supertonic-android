@@ -171,7 +171,7 @@ class LlmSettingsActivity : ComponentActivity() {
                         }
                         if (section == Section.MODELS) {
                         Text("Очередь серверов", style = MaterialTheme.typography.titleLarge)
-                        Text("Первый пункт — основной. Если он не ответил, Skaz пробует резерв 1, потом резерв 2, затем " +
+                        Text("При чтении в режиме «Авто» Skaz пробует основной сервер, затем резерв 1, резерв 2, " +
                             "остальные настроенные серверы, затем Gemma 4 и в конце обычную обработку словарями. " +
                             "Пустые пункты и серверы без модели или ключа пропускаются, поэтому можно заполнить только один пункт.",
                             style = MaterialTheme.typography.bodySmall)
@@ -305,7 +305,7 @@ class LlmSettingsActivity : ComponentActivity() {
                             Text("Для этой модели API не предоставляет известной настройки размышления; тумблер к ней не применяется.", style = MaterialTheme.typography.bodySmall)
                         }
                         Text("API может вернуть также модели звука и изображений. Для подготовки текста выберите текстовую LLM.", style = MaterialTheme.typography.bodySmall)
-                        Text("Авто пробует настроенные облака по порядку, затем скачанную Gemma 4. Ручной выбор облака имеет приоритет; при его сбое используется Gemma 4. Автономный режим никогда не обращается к облакам.", style = MaterialTheme.typography.bodySmall)
+                        Text("При подготовке книги вручную выбранный сервер не заменяется резервным. Если модель или ключ не настроены, проверьте настройки этого сервера. В режиме «Авто», а также при выключенной или автономной обработке чтения, для книги действует очередь серверов. Перед отправкой текста Skaz запрашивает подтверждение.", style = MaterialTheme.typography.bodySmall)
                         HorizontalDivider()
                         Text("Свой сервер (OpenAI-совместимый)", style = MaterialTheme.typography.titleLarge)
                         OutlinedTextField(config.customEndpoint, { config = config.copy(customEndpoint = it) },

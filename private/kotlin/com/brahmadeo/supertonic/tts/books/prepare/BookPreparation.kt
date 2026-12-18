@@ -608,6 +608,9 @@ object BookPreparation {
                         })
                     }
                 }
+            } catch (e: SceneReply.Rejected) {
+                stopped = true
+                mutable.value = State(message = "Разметка локаций остановлена: ${e.reason}. Готовые пакеты сохранены. Автоповтор отключён.")
             } catch (_: SceneBatchCache.Invalid) {
                 stopped = true
                 mutable.value = State(message = "Кэш локаций не прошёл проверку. Проверьте исходную книгу, плотность событий, настройки голосов толпы и GLiNER. Повторная оплата локаций автоматически не запущена.")
@@ -1007,15 +1010,30 @@ object BookPreparation {
         var outageSeen: Exception? = null
         for (provider in source.providers) {
             if (provider in deadProviders) continue
+            var correction: String? = null
             for (attempt in 1..BookRequestStats.MAX_ATTEMPTS) {
                 cancel.check()
                 try {
-                    val label = if (field == "english") "Перевод звука · " else ""
-                    stats.start(label + source.labelFor(provider), attempt, prompt.length + system.length, source.reasoningFor(provider, false))
-                    val raw = LlmProviders.cloudRequest(config, prompt, system, schema, provider == "gemini",
+                    val label = when {
+                        correction != null -> "Исправление JSON · "
+                        field == "english" -> "Перевод звука · "
+                        else -> ""
+                    }
+                    val sent = if (sceneSlot == null) prompt else SceneReply.prompt(prompt, sceneSlot, correction)
+                    stats.start(label + source.labelFor(provider), attempt, sent.length + system.length, source.reasoningFor(provider, false))
+                    val response = LlmProviders.cloudRequest(config, sent, system, schema, provider == "gemini",
                         tokens = if (field == "english") 400 else 8000,
                         deadlineMs = if (field == "english") 30_000L else 180_000L, cancellation = cancel, provider = provider)
                     cancel.check()
+                    val raw = if (sceneSlot == null) response else try {
+                        SceneReply.normalize(response, sceneSlot)
+                    } catch (e: SceneReply.Problem) {
+                        stats.failed(e)
+                        if (correction != null || attempt >= BookRequestStats.MAX_ATTEMPTS)
+                            throw SceneReply.Rejected("абзацы ${sceneSlot.first}–${sceneSlot.last}: ${e.reason}")
+                        correction = e.reason
+                        continue
+                    }
                     if (valid(raw)) {
                         saveAnswer(file, raw)
                         stats.accepted()
@@ -1041,6 +1059,14 @@ object BookPreparation {
                     val denied = message.startsWith("API HTTP 401") || message.startsWith("API HTTP 403") ||
                         message.startsWith("API HTTP 404") || message.contains("Введите ключ") || message.contains("Выберите модель")
                     if (message.startsWith("API HTTP 402")) deadProviders += provider
+                    if (correction != null) {
+                        // An automatic resume would lose the correction and pay again for the same bad answer.
+                        if (e is LlmProviders.CloudOutputLimitException && splittable()) {
+                            saveAnswer(split, "split")
+                            throw e
+                        }
+                        throw SceneReply.Rejected("не получен исправленный ответ: ${safeError(e)}")
+                    }
                     if (denied) { deadProviders += provider; if (first == null) first = e; break }
                     if (outage(e)) outageSeen = e
                     if (!stats.awaitRetry(e, attempt, cancel::check)) {

@@ -15,6 +15,41 @@ class BookCloudPolicyTest {
         return BookPreparation.Source(c, provider=="gemini", provider, chain)
     }
 
+    private val all = codex.copy(customModel = "other", ollamaModel = "cloud", ollamaKey = "test",
+        apinexKey = "test", tokenharborKey = "test", deepseekKey = "test", priority = listOf("gemini", "custom"))
+
+    @Test fun manualBookChoiceDoesNotInheritReadingBackups() {
+        for (mode in listOf(LlmMode.CUSTOM, LlmMode.OLLAMA, LlmMode.GEMINI, LlmMode.DEEPSEEK,
+            LlmMode.APINEX, LlmMode.TOKENHARBOR)) {
+            val config = all.copy(mode = mode)
+            assertEquals(listOf(mode.name.lowercase()), BookCloudPolicy.providers(config))
+        }
+    }
+
+    @Test fun unconfiguredManualServerDoesNotPromoteAnotherProvider() {
+        val missing = listOf(all.copy(customEndpoint = ""), all.copy(mode = LlmMode.OLLAMA, ollamaKey = ""),
+            all.copy(mode = LlmMode.GEMINI, geminiModel = ""), all.copy(mode = LlmMode.DEEPSEEK, deepseekKey = ""),
+            all.copy(mode = LlmMode.APINEX, apinexKey = ""), all.copy(mode = LlmMode.TOKENHARBOR, tokenharborKey = ""))
+        val approved = BookCloudPolicy.consent(source(all.copy(mode = LlmMode.GEMINI)))
+        for (config in missing) {
+            assertTrue(BookCloudPolicy.providers(config).isEmpty())
+            assertEquals("library", BookCloudPolicy.resolve(source(config), approved).provider)
+        }
+    }
+
+    @Test fun automaticPriorityAndQueuedConsentRemainSeparate() {
+        for (mode in listOf(LlmMode.AUTO, LlmMode.OFF, LlmMode.LOCAL)) {
+            val config = all.copy(mode = mode)
+            val selected = source(config)
+            assertEquals(listOf("gemini", "custom"), selected.providers.take(2))
+            val approved = BookCloudPolicy.consent(selected)
+            assertEquals(listOf("gemini"), BookCloudPolicy.resolve(selected, approved).providers)
+            val changed = source(config.copy(geminiKey = ""))
+            assertEquals("custom", changed.provider)
+            assertEquals("library", BookCloudPolicy.resolve(changed, approved).provider)
+        }
+    }
+
     @Test fun lookupAloneNeverAllowsLlm() {
         for (c in listOf(codex, codex.copy(mode=LlmMode.GEMINI), LlmConfig())) {
             val selected = source(c)

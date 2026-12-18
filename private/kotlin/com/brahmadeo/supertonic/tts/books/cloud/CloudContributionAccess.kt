@@ -2,6 +2,7 @@ package com.brahmadeo.supertonic.tts.books.cloud
 
 import android.os.SystemClock
 import com.brahmadeo.supertonic.tts.llm.LlmConfig
+import com.brahmadeo.supertonic.tts.llm.LlmMode
 import com.brahmadeo.supertonic.tts.llm.LlmProviders
 import com.brahmadeo.supertonic.tts.llm.cloudOrder
 import com.brahmadeo.supertonic.tts.llm.withCloudThinking
@@ -28,13 +29,17 @@ internal object CloudContributionAccess {
         else -> null
     }?.takeIf { (model, key) -> model.isNotBlank() && key.isNotBlank() }
 
-    fun configured(config: LlmConfig) = config.cloudOrder().any { credentials(config, it) != null }
+    // A contribution check can also consume tokens. Do not probe a backup in manual mode.
+    private fun candidates(config: LlmConfig) = config.cloudOrder().let {
+        if (config.mode == LlmMode.AUTO) it else it.take(1)
+    }
+    fun configured(config: LlmConfig) = candidates(config).any { credentials(config, it) != null }
 
     fun modelSource(config: LlmConfig, provider: String): CloudModelSource? =
         credentials(config, provider)?.first?.let { CloudModelSource.hosted(provider, it) }
 
     @Synchronized fun provider(config: LlmConfig, cancel: LlmProviders.CloudCancellation? = null): String? {
-        for (provider in config.cloudOrder()) {
+        for (provider in candidates(config)) {
             cancel?.check()
             val (model, key) = credentials(config, provider) ?: continue
             val fingerprint = CloudLibraryClient.sha("$provider\u0000$model\u0000$key".encodeToByteArray())
