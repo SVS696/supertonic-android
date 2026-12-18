@@ -87,11 +87,13 @@ class BookPreparationService : Service() {
         val stop = PendingIntent.getService(this, 0, Intent(this, BookPreparationService::class.java).setAction("stop"), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val current = live?.takeUnless { state.stage.startsWith("Остановка") }
         val text = current?.notification ?: state.stage
-        val total = current?.total ?: state.total
-        val done = current?.done ?: state.done
+        val measured = current?.takeIf { it.total > 0 }
+        val total = measured?.total ?: state.total
+        val done = measured?.done ?: state.done
+        val stage = state.stage + if (state.total > 1) " · готово ${state.done}/${state.total}" else ""
         return NotificationCompat.Builder(this, "book_preparation").setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle("Skaz: подготовка книги").setContentText(text)
-            .apply { if (current != null) setStyle(NotificationCompat.BigTextStyle().bigText("${state.stage}\n$text")) }
+            .apply { if (current != null) setStyle(NotificationCompat.BigTextStyle().bigText("$stage\n$text")) }
             .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true)
             .setProgress(total, done, total == 0)
             .addAction(android.R.drawable.ic_media_pause, "Остановить", stop).build()

@@ -254,6 +254,7 @@ class BooksActivity : ComponentActivity() {
                         verticalArrangement = Arrangement.spacedBy(14.dp)) {
                         Text("Книги с голосами персонажей", style = MaterialTheme.typography.headlineMedium)
                         if (preparation.running) PreparationProgress(preparation, elapsedSeconds)
+                        else if (preparation.message.isNotBlank()) Text(preparation.message)
                         ElevatedCard(Modifier.fillMaxWidth()) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Text("Подготовить книгу", style = MaterialTheme.typography.titleLarge)
@@ -413,7 +414,6 @@ class BooksActivity : ComponentActivity() {
                                     Text("Подготовка идёт. Прогресс — в начале экрана.", style = MaterialTheme.typography.bodySmall)
                                 } else if (nightQueue) Button(enabled = !busy, onClick = { queuePicker.launch(arrayOf("application/epub+zip", "application/x-fictionbook+xml", "application/xml", "text/xml", "application/zip", "*/*")) }) { Text("Добавить книги в очередь") }
                                 else Button(enabled = !busy, onClick = { epubPicker.launch(arrayOf("application/epub+zip", "application/x-fictionbook+xml", "application/xml", "text/xml", "application/zip", "*/*")) }) { Text("Выбрать книгу") }
-                                if (preparation.message.isNotBlank()) Text(preparation.message)
                             }
                         }
                         Text("Файл подготовленной книги (.mytts-book) — обычный ZIP: персонажи с именами и полом по разделам, " +
@@ -739,14 +739,19 @@ class BooksActivity : ComponentActivity() {
                         LinearProgressIndicator(progress = { live.done.toFloat() / live.total }, modifier = Modifier.fillMaxWidth())
                         Text(live.progress, style = MaterialTheme.typography.titleMedium)
                         Text("В текущем ответе, не во всей книге", style = MaterialTheme.typography.bodySmall)
-                    } else LinearProgressIndicator(Modifier.fillMaxWidth())
+                    }
                     if (live.timeout > 0) {
                         Text("Ответ: ${live.chars} зн. · ${live.detail}", style = MaterialTheme.typography.bodySmall)
                     }
-                } else if (state.total > 0) {
-                    LinearProgressIndicator(progress = { state.done.toFloat() / state.total }, modifier = Modifier.fillMaxWidth())
+                }
+                if (live == null || live.total == 0) {
+                    if (state.total > 1 || (state.total == 1 && live == null)) {
+                        LinearProgressIndicator(progress = { state.done.toFloat() / state.total }, modifier = Modifier.fillMaxWidth())
+                    } else LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
+                if (state.total > 0 && (state.total > 1 || live == null)) {
                     Text("Готово на этапе: ${state.done}/${state.total}", style = MaterialTheme.typography.bodySmall)
-                } else LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
                 if (requests.isNotBlank()) Text(requests, style = MaterialTheme.typography.bodySmall)
                 val usage = com.brahmadeo.supertonic.tts.llm.LlmProviders.bookUsage()
                 if (usage.isNotBlank()) Text(usage, style = MaterialTheme.typography.bodySmall)

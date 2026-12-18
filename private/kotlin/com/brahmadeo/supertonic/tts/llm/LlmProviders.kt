@@ -299,7 +299,9 @@ object LlmProviders {
                 if (cancellation?.usage == null || !c.customModel.startsWith("codex/")) return submit()
                 val statusUrl = OpenAiCompatApi.url(c.customEndpoint, "/status")
                 val chars = system.codePointCount(0, system.length) + prompt.codePointCount(0, prompt.length)
-                return BookLive.during(c.customModel, chars, read = {
+                val model = if ('@' in c.customModel) c.customModel else
+                    c.customModel + "@" + body.optString("reasoning_effort", "low")
+                return BookLive.during(model, chars, read = {
                     cancellation.check()
                     http(statusUrl, c.customKey, deadlineMs = 2500, allowHttp = true)
                 }, request = ::submit)
