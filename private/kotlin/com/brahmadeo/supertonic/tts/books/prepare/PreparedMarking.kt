@@ -115,7 +115,7 @@ object PreparedMarking {
         // Без размышления (как при чтении — решение пользователя) и с нормальным для подготовки книги сроком: срок
         // «быстрого» пути (8 с + 4 мс на знак) размышляющая модель не успевала, соединение рвалось («Socket closed»).
         val prepared = LlmProviders.cloud(source.withThinking(false).config, batch, source.gemini, provider = source.provider,
-            slow = true, deadlineMs = 180_000L)
+            slow = true, deadlineMs = 180_000L, cancellation = cancel)
         cancel.check()
         source.answered()
         runCatching {

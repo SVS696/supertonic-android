@@ -22,8 +22,10 @@ object BookQueue {
     data class Entry(val id: String, val name: String, val file: File, val replies: Boolean, val smart: Boolean, val scenes: Boolean,
                      val thinking: Boolean, val failures: Int, val text: Boolean = false,
                      /** На паузе: облако отказало (лимит, токены, сеть); причина и когда продолжить сама. */
-                     val pausedReason: String? = null, val resumeAt: Long = 0L, val pauses: Int = 0, val designedVoices: Boolean = false, val withSounds: Boolean = false) {
-        val paused: Boolean get() = pausedReason != null
+                     val pausedReason: String? = null, val resumeAt: Long = 0L, val pauses: Int = 0, val designedVoices: Boolean = false, val withSounds: Boolean = false,
+                     val stopped: Boolean = false) {
+        val paused: Boolean get() = !stopped && pausedReason != null
+        fun canStart(now: Boolean) = failures < MAX_FAILURES && (now || (!paused && !stopped))
     }
     const val NIGHT_KEY = "book_queue_night"
     const val NIGHT_FROM = 0
@@ -60,7 +62,8 @@ object BookQueue {
             val file = File(d, o.getString("name")).takeIf { it.isFile } ?: return@runCatching null
             Entry(d.name, o.getString("name"), file, o.optBoolean("replies", true), o.optBoolean("smart"), o.optBoolean("scenes"),
                 o.optBoolean("thinking", true), o.optInt("failures"), o.optBoolean("text"),
-                o.optString("paused").takeIf { it.isNotEmpty() }, o.optLong("resume_at"), o.optInt("pauses"), o.optBoolean("designed_voices"), o.optBoolean("sounds", prefs(context).getBoolean("scenes_sounds", false)))
+                o.optString("paused").takeIf { it.isNotEmpty() }, o.optLong("resume_at"), o.optInt("pauses"), o.optBoolean("designed_voices"), o.optBoolean("sounds", prefs(context).getBoolean("scenes_sounds", false)),
+                o.optBoolean("stopped"))
         }.getOrNull() }?.sortedBy { it.id }.orEmpty()
         mutable.value = list
         return list
@@ -107,7 +110,7 @@ object BookQueue {
         }
         val pauses = o.optInt("pauses") + 1
         val delay = PAUSE_STEPS_MIN.getOrElse(pauses - 1) { PAUSE_STEPS_MIN.last() } * 60_000L
-        o.put("sounds", withSounds).put("paused", reason.ifBlank { "облако недоступно" }).put("resume_at", System.currentTimeMillis() + delay).put("pauses", pauses)
+        o.put("stopped", false).put("sounds", withSounds).put("paused", reason.ifBlank { "облако недоступно" }).put("resume_at", System.currentTimeMillis() + delay).put("pauses", pauses)
         writeEntry(d, o)
         refresh(context)
         BookResumeJob.schedule(context)
@@ -138,7 +141,7 @@ object BookQueue {
         // Never beside the generator's own work (an NPU compile holds the chip and several GB).
         if (com.brahmadeo.supertonic.tts.ambience.AmbienceGeneration.state.value.running) return false
         // Книги на паузе ждут своего времени (BookResumeJob); «Подготовить сейчас» берёт и их.
-        val next = refresh(context).firstOrNull { it.failures < MAX_FAILURES && (now || !it.paused) } ?: return false
+        val next = refresh(context).firstOrNull { it.canStart(now) } ?: return false
         val source = runCatching { BookPreparation.source(context).withThinking(next.thinking) }.getOrNull() ?: return false
         return launch(context, next, source)
     }
@@ -179,9 +182,22 @@ object BookQueue {
 
     /** From BookPreparation when a run ends: a queued book that was prepared leaves the queue, a failed one counts the
      * failure (twice — it stays, skipped, for the user to see); then the next one, while the night lasts. */
-    internal fun finished(context: Context, uri: Uri, prepared: Boolean, paused: Boolean = false) {
+    internal fun finished(context: Context, uri: Uri, prepared: Boolean, paused: Boolean = false, stopped: Boolean = false) {
         // Пауза облака — не неудача книги: счётчик ошибок не растёт, продолжение по таймеру.
         val directory = queued(context, uri)
+        if (stopped) {
+            running = null
+            chain = false
+            // «Остановить» не означает сбой книги и не разрешает ночной или отложенный перезапуск.
+            if (directory != null) runCatching {
+                val entry = readEntry(directory)
+                entry.remove("paused")
+                writeEntry(directory, entry.put("stopped", true).put("chain", false))
+            }
+            refresh(context)
+            BookResumeJob.schedule(context)
+            return
+        }
         if (paused) {
             if (running == directory?.name) running = null
             chain = false
@@ -225,7 +241,7 @@ class BookNightJob : JobService() {
         private const val ID = 4210
         fun schedule(context: Context) {
             val jobs = context.getSystemService(JobScheduler::class.java) ?: return
-            val waiting = BookQueue.nightOn(context) && BookQueue.refresh(context).isNotEmpty()
+            val waiting = BookQueue.nightOn(context) && BookQueue.refresh(context).any { it.canStart(now = false) }
             jobs.cancel(ID)
             if (!waiting) return
             val now = Calendar.getInstance()

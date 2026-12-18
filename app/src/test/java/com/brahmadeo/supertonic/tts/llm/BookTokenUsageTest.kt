@@ -5,6 +5,12 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BookTokenUsageTest {
+    @Test fun explicitCodexHasNoPaidFallback() {
+        val c = LlmConfig(mode = LlmMode.CUSTOM, customModel = "codex/gpt-6-luna@low", geminiKey = "test", geminiModel = "test")
+        assertEquals(listOf("custom"), c.cloudOrder())
+        assertTrue("gemini" in c.copy(customModel = "other").cloudOrder())
+    }
+
     @Test fun noDoubleCountingReasoning() {
         val usage = BookTokenUsage()
         assertTrue(usage.summary().isEmpty())

@@ -336,7 +336,7 @@ class BooksActivity : ComponentActivity() {
                                 if (queue.isNotEmpty()) {
                                     Text("В очереди: ${queue.size}", style = MaterialTheme.typography.titleSmall)
                                     for (e in queue) Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                                        Text(e.name + (if (e.paused) " · пауза: ${e.pausedReason}; продолжу в " +
+                                        Text(e.name + (if (e.stopped) " · остановлено, запуск вручную" else if (e.paused) " · пауза: ${e.pausedReason}; продолжу в " +
                                                 java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(e.resumeAt))
                                             else "") + (if (e.failures > 0) " · не удалось ${e.failures} раз" else ""), Modifier.weight(1f),
                                             style = MaterialTheme.typography.bodySmall)

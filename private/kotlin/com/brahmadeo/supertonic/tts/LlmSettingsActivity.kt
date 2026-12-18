@@ -338,7 +338,9 @@ class LlmSettingsActivity : ComponentActivity() {
                         }
                         OutlinedTextField(config.customModel, { config = config.copy(customModel = it) },
                             label = { Text("Имя модели (если списка нет)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                        Toggle("Размышление на своём сервере (медленнее)", config.customThinking) { config = config.copy(customThinking = it); save() }
+                        if (config.customModel.startsWith("codex/")) {
+                            Text("Уровень рассуждения задаёт суффикс модели после @. В режиме «Свой сервер» для Codex платные резервные API отключены. Для подготовки книги выключите обмен с облачной базой Skaz.", style = MaterialTheme.typography.bodySmall)
+                        } else Toggle("Размышление на своём сервере (медленнее)", config.customThinking) { config = config.copy(customThinking = it); save() }
                         Text("Подходит любой сервер с ChatGPT-совместимым API: llama.cpp, vLLM, LM Studio, OpenRouter и подобные. " +
                             "Адрес можно указывать с /v1 и без него. Работает и http:// — для сервера в своей сети; в этом случае ключ " +
                             "идёт по сети открытым текстом, поэтому в интернете используйте https. Ключ хранится зашифрованным в Android Keystore. " +

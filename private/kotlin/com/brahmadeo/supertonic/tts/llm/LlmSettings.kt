@@ -68,6 +68,8 @@ val CLOUD_TITLES: Map<String, String> = linkedMapOf(
  * (основной → резерв 1 → резерв 2), then every other configured server. Empty slots and servers without a model
  * or a key are skipped by the caller, so the chain runs down to Gemma 4 or the offline dictionaries. */
 fun LlmConfig.cloudOrder(): List<String> {
+    // Выбор подписки вручную не даёт разрешения списывать деньги с резервных API.
+    if (mode == LlmMode.CUSTOM && customModel.startsWith("codex/")) return listOf("custom")
     if (mode == LlmMode.OFF || mode == LlmMode.LOCAL) return emptyList()
     val chosen = when (mode) {
         LlmMode.OLLAMA -> "ollama"

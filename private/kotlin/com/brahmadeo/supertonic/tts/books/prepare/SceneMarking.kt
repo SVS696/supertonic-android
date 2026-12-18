@@ -388,7 +388,10 @@ internal object SceneMarking {
     private fun forGenerator(text: String, min: Int, max: Int, translate: (String) -> String?): String? {
         val clean = text.trim()
         if (english(clean, min, max)) return clean
-        val translated = runCatching { translate(clean) }.getOrNull()?.trim() ?: return null
+        val translated = runCatching { translate(clean) }.getOrElse {
+            if (it is java.util.concurrent.CancellationException) throw it
+            null
+        }?.trim() ?: return null
         return translated.takeIf { english(it, min, max) }
     }
 
@@ -417,7 +420,8 @@ internal object SceneMarking {
              hint: ((List<Int>) -> String?)? = null,
              /** Тип места абзаца от GLiNER: (код акустики, уверенность); добирает пропущенную акустику. */
              localType: ((Int) -> Pair<String, Float>?)? = null,
-             eventProgress: (String, Int, Int) -> Unit = { _, _, _ -> }): Result {
+             eventProgress: (String, Int, Int) -> Unit = { _, _, _ -> },
+             askSingle: (String) -> String = ask): Result {
         val batches = batches(paragraphs, density)
         val placeOf = arrayOfNulls<String>(paragraphs.size)
         val sounds = LinkedHashMap<String, Pair<String, String>>() // key -> (name, sound)
@@ -455,7 +459,8 @@ internal object SceneMarking {
             var raw = ""
             var split = false
             val answer = runCatching {
-                raw = ask(prompt(numbered, batch.first() + 1, before, previous?.let { sounds[it]?.first }, sounds.values.toList(), moodMusic.values.toList(), density, batch.sumOf { paragraphs[it].text.length },
+                val request = if (batch.size == 1) askSingle else ask
+                raw = request(prompt(numbered, batch.first() + 1, before, previous?.let { sounds[it]?.first }, sounds.values.toList(), moodMusic.values.toList(), density, batch.sumOf { paragraphs[it].text.length },
                     hint?.let { h -> runCatching { h(batch) }.getOrNull() }, crowd))
                 scenes(raw)
             }.getOrElse { e ->

@@ -218,11 +218,12 @@ object BookPreparation {
         val startedAt = System.currentTimeMillis()
         deadProviders.clear()
         stats.reset()
-        LlmProviders.resetBookUsage()
+        LlmProviders.resetBookUsage(cancel)
         mutable.value = State(running = true, stage = "Копирование книги", startedAt = startedAt)
         job = scope.launch(start = CoroutineStart.LAZY) {
             var temp: File? = null
             var paused: BookQueue.Entry? = null
+            var stopped = false
             var sounds: SoundsInParallel? = null
             try {
                 run {
@@ -532,6 +533,7 @@ object BookPreparation {
                 sounds?.let { s -> mutable.value = mutable.value.copy(stage = "Пауза LLM (${p.reason}): досчитываются фоновые звуки"); runCatching { s.finish() } }
                 sounds = null
                 if (runCatching { cancel.check() }.isFailure) {
+                    stopped = true
                     mutable.value = State(message = "Подготовка остановлена. Уже полученные ответы сохранены; можно выбрать книгу снова.")
                 } else {
                     // Книга не падает: копия файла и параметры уходят в очередь как «на паузе», ответы LLM уже в кэше.
@@ -544,10 +546,14 @@ object BookPreparation {
                             "или кнопкой «Продолжить сейчас»."
                         else "Облако недоступно (${p.reason}). Готовые ответы сохранены; выберите книгу снова позже.")
                 }
+            } catch (e: CacheWriteFailure) {
+                stopped = true
+                mutable.value = State(message = "Не удалось сохранить ответ LLM на телефоне. Проверьте свободное место. Автоповтор отключён.")
             } catch (_: CancellationException) {
+                stopped = true
                 mutable.value = State(message = "Подготовка остановлена. Уже полученные ответы сохранены; можно выбрать книгу снова.")
             } catch (t: Exception) {
-                val stopped = runCatching { cancel.check() }.isFailure
+                stopped = cancel.isCancelled
                 if (!stopped) report(ctx, t)
                 mutable.value = State(message = if (stopped) "Подготовка остановлена. Можно выбрать книгу снова." else safeError(t) + " [${t.javaClass.simpleName}]")
             } finally {
@@ -560,7 +566,7 @@ object BookPreparation {
                     ctx.stopService(Intent(ctx, BookPreparationService::class.java))
                     job = null; cancellation = null
                 }
-                BookQueue.finished(ctx, uri, mutable.value.bookId != null, paused = paused != null)
+                BookQueue.finished(ctx, uri, mutable.value.bookId != null, paused = paused != null, stopped = stopped)
             }
         }.also { it.start() }
     }
@@ -581,8 +587,7 @@ object BookPreparation {
                 else try { com.brahmadeo.supertonic.tts.books.smart.SmartRecap.request(plain, prompt, tokens, cancel, multi) }
                     catch (e: CancellationException) { throw e } catch (e: Exception) { throw pauseOr(e) }.also { answer ->
                     plain.answered()
-                    val tmp = File(folder, "${file.name}.tmp")
-                    try { tmp.writeText(answer); tmp.renameTo(file) } finally { tmp.delete() }
+                    saveAnswer(file, answer)
                 }
             },
             { done, total -> mutable.value = State(true, "Умная книга: краткое содержание разделов", done, total, startedAt = startedAt) },
@@ -751,15 +756,23 @@ object BookPreparation {
     }
 
     private fun markScenesWith(ctx: Context, plan: BookPreparationPlan, folder: File, source: Source, cancel: LlmProviders.CloudCancellation,
-                               startedAt: Long, hint: ((List<Int>) -> String?)?, localType: ((Int) -> Pair<String, Float>?)?): SceneMarking.Result =
-        SceneMarking.mark(plan.paragraphs, { prompt -> jsonRequest(folder, "scenes", prompt, PromptOverrides.get("scenes"), SceneMarking.schema(), null, source, cancel) },
+                               startedAt: Long, hint: ((List<Int>) -> String?)?, localType: ((Int) -> Pair<String, Float>?)?): SceneMarking.Result {
+        val music = com.brahmadeo.supertonic.tts.ambience.MusicPrompt
+        fun scene(prompt: String, canSplit: Boolean) = jsonRequest(folder, "scenes", prompt,
+            PromptOverrides.get("scenes"), SceneMarking.schema(), null, source, cancel, canSplit = canSplit)
+        return SceneMarking.mark(plan.paragraphs, { prompt -> scene(prompt, true) },
             { done, all -> mutable.value = State(true, "Локации сцен", done, all, startedAt = startedAt) }, cancel::check, plan.sections.map { it.id },
             ctx.getSharedPreferences("SupertonicPrefs", 0).getInt(SceneMarking.EVENTS_DENSITY, SceneMarking.DEFAULT_DENSITY),
             // The generator knows English only: a description the model wrote in Russian (or another language) is
             // translated by the configured cloud (Gemma 4 as the fallback), exactly like «Своя музыка».
-            translate = { text -> runCatching {
-                com.brahmadeo.supertonic.tts.ambience.MusicPrompt.englishSound(ctx, text, source::translatedBy)
-            }.getOrNull() },
+            askSingle = { prompt -> scene(prompt, false) },
+            translate = { text ->
+                if (!music.cyrillic(text)) text else {
+                    cancel.check()
+                    music.soundText(jsonRequest(folder, "sound-translation", text, music.SOUND_INSTRUCTION,
+                        music.schema, "english", source, cancel, localFallback = { music.localSound(ctx, text) }))
+                }
+            },
             // Second pass: the descriptions of the actions no kind of the closed list could name are grouped into kinds
             // of their own (one request per book); a lone action is dropped instead of played as «something else».
             // Этап виден в уведомлении: один запрос на всю книгу, с размышлением — минуты (раньше висело «Локации сцен 7/10»).
@@ -787,6 +800,7 @@ object BookPreparation {
             newKindMentions = if (ctx.getSharedPreferences("SupertonicPrefs", 0).getInt(SceneMarking.EVENTS_DENSITY, SceneMarking.DEFAULT_DENSITY) >= 4) 1
                 else SceneMarking.NEW_KIND_MENTIONS,
             hint = hint, localType = localType)
+    }
 
     /** Уточняющий запрос: готовые записи открытой базы для каждого вида звука проверяет облако по их описанию
      * ([EventJudge]). null — проверять нечего (база записей выключена или не скачана) или облако не ответило ни
@@ -845,6 +859,27 @@ object BookPreparation {
         return if (head.startsWith("PK") && !head.contains("mimetypeapplication/epub")) "book.fb2.zip" else if (head.startsWith("PK")) "book.epub" else "book.fb2"
     }
 
+    // Прерываем и необязательные проходы: повторный запрос не устраняет ошибку записи на телефон.
+    internal class CacheWriteFailure(cause: Throwable) : java.util.concurrent.CancellationException("Ошибка кэша LLM") {
+        init { initCause(cause) }
+    }
+
+    internal fun saveAnswer(file: File, answer: String) {
+        val tmp = File(file.parentFile, "${file.name}.tmp")
+        try {
+            tmp.writeText(answer)
+            check(tmp.renameTo(file))
+        } catch (e: Exception) {
+            throw CacheWriteFailure(e)
+        } finally { tmp.delete() }
+    }
+
+    internal fun validRoles(prompt: String, raw: String): Boolean = runCatching {
+        val items = JSONObject(prompt).getJSONArray("paragraphs")
+        val texts = List(items.length()) { items.getJSONObject(it).getString("text") }
+        texts.isNotEmpty() && VoiceRoleProtocol.parseValidated(raw, texts).all { it != null }
+    }.getOrDefault(false)
+
     /** One role request, cached by its prompt: up to three attempts on network or server errors. */
     private fun roleRequest(folder: File, prompt: String, source: Source, cancel: LlmProviders.CloudCancellation): String =
         jsonRequest(folder, "roles", prompt, PromptOverrides.get("roles"), VoiceRoleProtocol.schema(), "paragraphs", source, cancel)
@@ -852,11 +887,14 @@ object BookPreparation {
     /** One JSON request without thinking, cached by its prompt under [kind]; saved only when it has [field]
      * (null: the scene list [SceneMarking.scenes] can be read from it). */
     private fun jsonRequest(folder: File, kind: String, prompt: String, system: String, schema: JSONObject, field: String?,
-                            source: Source, cancel: LlmProviders.CloudCancellation): String {
+                            source: Source, cancel: LlmProviders.CloudCancellation, canSplit: Boolean = false,
+                            localFallback: (() -> String?)? = null): String {
         // The instruction is part of the key: a changed prompt (a new version) never reuses an old answer.
         val file = File(folder, "$kind.${BookPreparationPlan.hash("$system\u0000$schema\u0000$prompt".toByteArray())}.json")
         fun valid(raw: String): Boolean = runCatching {
-            if (field == null) SceneMarking.scenes(raw).let { true }
+            if (field == "english") return@runCatching com.brahmadeo.supertonic.tts.ambience.MusicPrompt.soundText(raw) != null
+            if (field == "paragraphs") validRoles(prompt, raw)
+            else if (field == null) SceneMarking.scenes(raw).let { true }
             else {
                 val json = JSONObject(raw.substring(raw.indexOf('{'), raw.lastIndexOf('}') + 1))
                 if (field == "motor_vehicles") json.has(field) else json.optJSONArray(field) != null
@@ -864,6 +902,13 @@ object BookPreparation {
         }.getOrDefault(false)
         if (file.isFile && file.length() <= 512 * 1024)
             runCatching { file.readText() }.getOrNull()?.takeIf(::valid)?.let { stats.cached(); source.answered(null); return it }
+        // Если этот пакет уже пришлось делить, до сети повторяем деление и читаем готовые половины.
+        // Для одного абзаца это недопустимо: другой провайдер ещё может дать полный ответ.
+        val split = File(folder, "${file.name}.split")
+        fun splittable() = canSplit || (kind == "roles" && runCatching {
+            JSONObject(prompt).getJSONArray("paragraphs").length() > 1
+        }.getOrDefault(false))
+        if (split.isFile && splittable()) throw LlmProviders.CloudOutputLimitException()
         val config = source.withThinking(false).config
         // Та же цепочка, что при чтении: основной сервер, затем резерв. Отказ одного облака (ключ, 401, лимит)
         // не срывает подготовку — запрос уходит на следующий. Отказавший сервер запоминается до конца подготовки.
@@ -875,18 +920,27 @@ object BookPreparation {
             for (attempt in 1..3) {
                 cancel.check()
                 try {
-                    stats.start(source.labelFor(provider), attempt, prompt.length + system.length, source.reasoningFor(provider, false))
+                    val label = if (field == "english") "Перевод звука · " else ""
+                    stats.start(label + source.labelFor(provider), attempt, prompt.length + system.length, source.reasoningFor(provider, false))
                     val raw = LlmProviders.cloudRequest(config, prompt, system, schema, provider == "gemini",
-                        tokens = 8000, deadlineMs = 3 * 60 * 1000L, cancellation = cancel, provider = provider)
+                        tokens = if (field == "english") 400 else 8000,
+                        deadlineMs = if (field == "english") 30_000L else 180_000L, cancellation = cancel, provider = provider)
                     cancel.check()
                     if (valid(raw)) {
-                        val tmp = File(folder, "${file.name}.tmp")
-                        try { tmp.writeText(raw); check(tmp.renameTo(file)) { "Не удалось сохранить ответ LLM" } } finally { tmp.delete() }
+                        saveAnswer(file, raw)
                         stats.accepted()
                         source.answered(provider)
                         return raw
                     }
                     stats.failed(null)
+                    // Не кэшируем неполную разметку и не оплачиваем её повторно у резерва.
+                    // ReplyMarking применит корректные абзацы и локальную замену для остальных.
+                    if (field == "paragraphs" && runCatching {
+                        JSONObject(raw.substring(raw.indexOf('{'), raw.lastIndexOf('}') + 1)).optJSONArray(field) != null
+                    }.getOrDefault(false)) {
+                        source.answered(provider)
+                        return raw
+                    }
                     if (first == null) first = IllegalStateException("LLM вернула ответ не в формате JSON")
                     break
                 } catch (e: CancellationException) { throw e
@@ -896,6 +950,7 @@ object BookPreparation {
                     val message = e.message.orEmpty()
                     val denied = message.startsWith("API HTTP 401") || message.startsWith("API HTTP 403") ||
                         message.startsWith("API HTTP 404") || message.contains("Введите ключ") || message.contains("Выберите модель")
+                    if (message.startsWith("API HTTP 402")) deadProviders += provider
                     if (denied) { deadProviders += provider; if (first == null) first = e; break }
                     if (outage(e)) outageSeen = e
                     val temporary = e is java.io.IOException || message.startsWith("LLM превышен лимит запроса") ||
@@ -909,6 +964,16 @@ object BookPreparation {
         }
         // Хоть одно облако отказало временно (лимит, сеть) — это пауза, а не ошибка книги.
         outageSeen?.let { throw pauseOr(it) }
+        if (first is LlmProviders.CloudOutputLimitException && splittable()) saveAnswer(split, "split")
+        if (localFallback != null) {
+            cancel.check()
+            localFallback()?.takeIf(::valid)?.let { raw ->
+                cancel.check()
+                saveAnswer(file, raw)
+                source.answered(null)
+                return raw
+            }
+        }
         throw first ?: IllegalStateException("LLM не вернула ответ")
     }
 
@@ -976,8 +1041,7 @@ object BookPreparation {
                     cancel.check()
                     val answer = CastCheck.parse(raw, kind)
                     if (answer != null && accept(answer)) {
-                        val tmp = File(folder, "${file.name}.tmp")
-                        try { tmp.writeText(answer.toString()); check(tmp.renameTo(file)) { "Не удалось сохранить ответ LLM" } } finally { tmp.delete() }
+                        saveAnswer(file, answer.toString())
                         stats.accepted()
                         source.answered(provider)
                         return answer
@@ -996,6 +1060,7 @@ object BookPreparation {
                     val message = e.message.orEmpty()
                     val denied = message.startsWith("API HTTP 401") || message.startsWith("API HTTP 403") ||
                         message.startsWith("API HTTP 404") || message.contains("Введите ключ") || message.contains("Выберите модель")
+                    if (message.startsWith("API HTTP 402")) deadProviders += provider
                     if (denied) { deadProviders += provider; if (first == null) first = e; break }
                     if (outage(e)) outageSeen = e
                     val temporary = e is java.io.IOException || message.startsWith("LLM превышен лимит запроса") || message.startsWith("API HTTP 429") || Regex("^API HTTP 5\\d\\d").containsMatchIn(message)
