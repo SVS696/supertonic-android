@@ -63,7 +63,8 @@ class BookPreparationService : Service() {
                 if (!state.running) break
                 val now = SystemClock.elapsedRealtime()
                 val reason = when (guard.check(now, PreparationGuard.Progress(
-                    state.stage, state.done, state.sounds, BookPreparation.completedRequests))) {
+                    state.stage, state.done, state.sounds, BookPreparation.completedRequests,
+                    BookLive.activity.get(), BookPreparation.startedRequests))) {
                     PreparationGuard.Stop.LIMIT -> "Истёк лимит подготовки: $minutes мин."
                     PreparationGuard.Stop.STALLED -> "Нет прогресса ${PreparationGuard.STALL_MINUTES} мин. Этап: ${state.stage}."
                     null -> null

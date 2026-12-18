@@ -85,21 +85,34 @@ object LlmProviders {
     fun bookUsage() = bookTokens.summary()
 
     private fun http(url: String, key: String, body: JSONObject? = null, gemini: Boolean = false, deadlineMs: Long = 12000,
-                     cancellation: CloudCancellation? = null, allowHttp: Boolean = false): JSONObject {
+                     cancellation: CloudCancellation? = null, allowHttp: Boolean = false, activity: CodexActivity? = null): JSONObject {
         cancellation?.check()
         // Свой сервер может стоять рядом в локальной сети без сертификата; облачные провайдеры — только HTTPS.
         require(URL(url).protocol == "https" || (allowHttp && URL(url).protocol == "http")) { "Нужен адрес http:// или https://" }
         val connection = URL(url).openConnection() as HttpURLConnection
         if (cancellation == null && body != null) activeHttp.add(connection)
         val expired = java.util.concurrent.atomic.AtomicBoolean()
-        val watchdog = timer.schedule({ expired.set(true); runCatching { connection.disconnect() } },deadlineMs,java.util.concurrent.TimeUnit.MILLISECONDS)
+        // A book POST has no absolute deadline. Other providers may be silent until the last byte;
+        // use transport inactivity there and leave the user-configured session guard in charge.
+        val bookPost = cancellation?.usage != null && body != null && !url.endsWith("/api/show")
+        val watchdog = when {
+            activity != null -> timer.scheduleWithFixedDelay({
+                if (activity.silent() && expired.compareAndSet(false, true)) runCatching { connection.disconnect() }
+            }, 5, 5, java.util.concurrent.TimeUnit.SECONDS)
+            bookPost -> null
+            else -> timer.schedule({ expired.set(true); runCatching { connection.disconnect() } },
+                deadlineMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+        }
         try {
             cancellation?.attach(connection)
-            connection.connectTimeout = minOf(6000L,deadlineMs).coerceAtLeast(1).toInt()
-            // A non-streaming reply arrives only when generation ends: let the request deadline rule.
-            connection.readTimeout = (if (body == null) minOf(10000L, deadlineMs) else deadlineMs).coerceAtLeast(1).toInt()
+            connection.connectTimeout = if (activity != null || bookPost) 6000 else minOf(6000L,deadlineMs).coerceAtLeast(1).toInt()
+            connection.readTimeout = when {
+                activity != null -> CodexActivity.SILENCE_MS
+                bookPost -> CodexActivity.SILENCE_MS
+                else -> (if (body == null) minOf(10000L, deadlineMs) else deadlineMs).coerceAtLeast(1).toInt()
+            }
             connection.instanceFollowRedirects = false
-            connection.setRequestProperty("Accept", "application/json")
+            connection.setRequestProperty("Accept", if (activity == null) "application/json" else "application/x-ndjson, application/json")
             connection.setRequestProperty("User-Agent", "Supertonic-Android")
             val credential = key.trim()
             if (credential.isNotBlank()) connection.setRequestProperty(if (gemini) "x-goog-api-key" else "Authorization", if (gemini) credential else "Bearer $credential")
@@ -116,18 +129,23 @@ object LlmProviders {
                 429 -> "API HTTP 429: лимит запросов; повторите позже"
                 else -> "API HTTP $code"
             } }
-            val bytes = connection.inputStream.use { it.readNBytesCompat(512 * 1024) }
+            val response = connection.inputStream.use { input ->
+                if (activity != null && connection.contentType.orEmpty().startsWith("application/x-ndjson", ignoreCase = true))
+                    activity.read(input) { cancellation?.check() }
+                else JSONObject(String(input.readNBytesCompat(512 * 1024), Charsets.UTF_8))
+            }
             cancellation?.check()
             check(!expired.get()) { "LLM превышен лимит запроса" }
-            return JSONObject(String(bytes, Charsets.UTF_8)).also {
+            return response.also {
                 if (body != null && !url.endsWith("/api/show")) cancellation?.usage?.record(it)
             }
         } catch (e: java.io.IOException) {
             // Сторож срока рвёт соединение — это «превышен лимит запроса», а не обрыв сети («Socket closed»).
             cancellation?.check()
+            if (expired.get() && activity != null) throw java.net.SocketTimeoutException("Нет активности адаптера")
             if (expired.get()) throw IllegalStateException("LLM превышен лимит запроса", e)
             throw e
-        } finally { watchdog.cancel(false); activeHttp.remove(connection); cancellation?.detach(connection); connection.disconnect() }
+        } finally { watchdog?.cancel(false); activeHttp.remove(connection); cancellation?.detach(connection); connection.disconnect() }
     }
     private fun java.io.InputStream.readNBytesCompat(limit: Int): ByteArray {
         val out = java.io.ByteArrayOutputStream()
@@ -292,19 +310,17 @@ object LlmProviders {
                 if (c.customModel.startsWith("codex/")) {
                     body.put("response_format", JSONObject().put("type", "json_schema")
                         .put("json_schema", JSONObject().put("name", "book").put("schema", responseSchema)))
-                    body.put("skaz_timeout_ms", remaining())
+                    if (cancellation != null) body.put("skaz_activity", true)
                 }
-                fun submit() = DeepSeekApi.content(http(url, c.customKey, body,
-                    deadlineMs = remaining(), cancellation = cancellation, allowHttp = true))
-                if (cancellation?.usage == null || !c.customModel.startsWith("codex/")) return submit()
-                val statusUrl = OpenAiCompatApi.url(c.customEndpoint, "/status")
+                fun submit(activity: CodexActivity?) = DeepSeekApi.content(http(url, c.customKey, body,
+                    deadlineMs = remaining(), cancellation = cancellation, allowHttp = true, activity = activity))
+                // Short playback lookahead calls have their own latency budget, not the book worker.
+                if (cancellation == null || !c.customModel.startsWith("codex/")) return submit(null)
+                if (cancellation.usage == null) return submit(CodexActivity())
                 val chars = system.codePointCount(0, system.length) + prompt.codePointCount(0, prompt.length)
                 val model = if ('@' in c.customModel) c.customModel else
                     c.customModel + "@" + body.optString("reasoning_effort", "low")
-                return BookLive.during(model, chars, read = {
-                    cancellation.check()
-                    http(statusUrl, c.customKey, deadlineMs = 2500, allowHttp = true)
-                }, request = ::submit)
+                return BookLive.during(model, chars, request = ::submit)
             }
             // Новые модели OpenAI на max_tokens отвечают 400: повторяем с max_completion_tokens. Сервер, который
             // не знает поля reasoning_effort, тоже отвечает 400: тогда повторяем без этого поля.
@@ -393,6 +409,14 @@ object LlmProviders {
                     val body = JSONObject().put("model", c.customModel).put("stream", true)
                         .put("temperature", temperature).put(tokenField, tokens).put("messages", messages)
                     if (sendEffort) body.put("reasoning_effort", if (c.customThinking) "medium" else "none")
+                    // The Skaz bridge returns a single final text even in SSE mode. Use its activity
+                    // frames while waiting, including for retellings without a JSON schema.
+                    if (c.customModel.startsWith("codex/")) {
+                        body.put("stream", false).put("skaz_activity", true)
+                        piece(DeepSeekApi.content(http(url, c.customKey, body, cancellation = cancellation,
+                            allowHttp = true, activity = CodexActivity())))
+                        return
+                    }
                     httpStream(url, c.customKey, body, false, remaining(), cancellation, allowHttp = true) { line ->
                         val data = line.removePrefix("data:").trim()
                         if (line.startsWith("data:") && data.isNotEmpty() && data != "[DONE]") JSONObject(data).optJSONArray("choices")?.optJSONObject(0)?.let { choice ->

@@ -3,8 +3,6 @@ package com.brahmadeo.supertonic.tts.llm
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 
 class BookLiveTest {
     private val model = "codex/gpt-6-luna@xhigh"
@@ -34,28 +32,74 @@ class BookLiveTest {
             assertFalse(live.notification.contains("%"))
         }
     }
-    @Test fun monitorFailureCannotRepeatOrFailTheModelRequest() {
-        val observed = CountDownLatch(1)
-        var calls = 0
-        val answer = BookLive.during(model, 90656, {
-            observed.countDown()
-            error("status offline")
-        }) {
-            calls++
-            assertTrue(observed.await(5, TimeUnit.SECONDS))
-            "ok"
+    private val answer = """{"choices":[{"message":{"content":"готово"}}]}""" + "\n"
+
+    @Test fun activityKeepsTheRequestAliveBeyondOldAbsoluteLimits() {
+        var clock = 0L
+        val frames = (1..15).joinToString("") { n ->
+            sample().apply { getJSONObject("active").put("events", n).put("seconds", n * 100) }.toString() + "\n"
         }
-        assertEquals(1, calls)
-        assertEquals("ok", answer)
+        val count = BookLive.activity.get()
+        BookLive.during(model, 90656, now = { clock }) { stream ->
+            val result = stream.read((frames + answer).byteInputStream()) {}
+            assertTrue(result.has("choices"))
+            assertEquals(1500, BookLive.status.value?.seconds)
+            assertEquals(15, BookLive.status.value?.events)
+            assertEquals(15L, BookLive.activity.get() - count)
+        }
+        assertNull(BookLive.status.value)
+        val lines = frames.lines().filter(String::isNotEmpty) + answer.trim()
+        val timed = object : java.io.InputStream() {
+            var next = 0
+            override fun read(): Int = error("unused")
+            override fun read(bytes: ByteArray, off: Int, len: Int): Int {
+                clock += 100_000
+                val data = (lines[next++] + "\n").toByteArray()
+                data.copyInto(bytes, off)
+                return data.size
+            }
+        }
+        assertTrue(CodexActivity(now = { clock }).read(timed) {}.has("choices"))
+        assertTrue(clock > 15 * 60_000L)
+    }
+
+    @Test fun staleOrUnrelatedFramesCannotExtendTheIdleWindow() {
+        var now = 0L
+        var updates = 0
+        val stream = CodexActivity({ now }) { updates++ }
+        val frames = listOf(sample(), sample(), sample().apply {
+            getJSONObject("active").put("id", "another").put("events", 900)
+        }).joinToString("\n", postfix="\n")
+        stream.read((frames+answer).byteInputStream()) {}
+        assertEquals(1, updates)
+        now += CodexActivity.SILENCE_MS
+        assertTrue(stream.silent())
+    }
+
+    @Test fun serverIdleIsRetryableAndDisconnectIsNotAValidAnswer() {
+        fun read(data: String) = runCatching { CodexActivity(now = {0L}).read(data.byteInputStream()) {} }.exceptionOrNull()
+        val failure = read("""{"error":{"code":504}}""" + "\n")
+        assertTrue(failure?.message.orEmpty().startsWith("API HTTP 504"))
+        assertTrue(read(sample().toString()+"\n") is java.io.EOFException)
+        assertTrue(read(answer.trim()) is java.io.EOFException)
+    }
+
+    @Test fun cancellationClearsLiveState() {
+        val result = runCatching {
+            BookLive.during(model, 90656, now = {1L}) { stream ->
+                stream.read(answer.byteInputStream()) { throw java.util.concurrent.CancellationException() }
+            }
+        }
+        assertTrue(result.exceptionOrNull() is java.util.concurrent.CancellationException)
         assertNull(BookLive.status.value)
     }
-    @Test fun onlyPendingRequestCanPublish() {
-        val answer = BookLive.during(model, 90656, { sample() }) {
-            val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-            while (BookLive.status.value == null && System.nanoTime() < end) Thread.sleep(25)
-            BookLive.status.value
+
+    @Test fun brokenUtf8BoundariesAndManyFramesAreSafe() {
+        val input = (sample().toString()+"\n").repeat(3000)+answer
+        val chunks = object : java.io.ByteArrayInputStream(input.toByteArray()) {
+            override fun read(b: ByteArray, off: Int, len: Int) = super.read(b,off,minOf(len,37))
         }
-        assertEquals(28, answer?.done)
-        assertNull(BookLive.status.value)
+        val result = CodexActivity(now = {0L}).read(chunks) {}
+        assertEquals("готово",result.getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content"))
     }
 }

@@ -813,6 +813,7 @@ class BooksActivity : ComponentActivity() {
         }
         val status by BookLive.status.collectAsState()
         val live = status?.takeUnless { state.stage.startsWith("Остановка") }
+            ?.let { BookLive.elapsed(it, android.os.SystemClock.elapsedRealtime()) }
         val requests by BookPreparation.requests.collectAsState()
         ElevatedCard(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

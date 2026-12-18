@@ -178,9 +178,10 @@ object BookPreparation {
         val thinking get() = if (provider == "custom") config.customThinking else if (provider == "tokenharbor") config.tokenharborThinking else if (provider == "apinex") config.apinexThinking else if (provider == "deepseek") config.deepseekThinking else if (gemini) config.geminiThinking else config.ollamaThinking
         override fun toString() = label // Never render LlmConfig (it contains credentials).
     }
-    private val stats = BookRequestStats()
+    private val stats = BookRequestStats { Log.i("BookPrep", it) }
     val requests = stats.status
     internal val completedRequests get() = stats.completed
+    internal val startedRequests get() = stats.started
     @Volatile private var stopReason = ""
     private fun stoppedMessage() = stopReason.ifEmpty { "Подготовка остановлена." } +
         " Готовые ответы сохранены. Можно запустить книгу снова."
@@ -986,8 +987,7 @@ object BookPreparation {
         var outageSeen: Exception? = null
         for (provider in source.providers) {
             if (provider in deadProviders) continue
-            var delay = 4000L
-            for (attempt in 1..3) {
+            for (attempt in 1..BookRequestStats.MAX_ATTEMPTS) {
                 cancel.check()
                 try {
                     val label = if (field == "english") "Перевод звука · " else ""
@@ -1023,12 +1023,10 @@ object BookPreparation {
                     if (message.startsWith("API HTTP 402")) deadProviders += provider
                     if (denied) { deadProviders += provider; if (first == null) first = e; break }
                     if (outage(e)) outageSeen = e
-                    val temporary = e is java.io.IOException || message.startsWith("LLM превышен лимит запроса") ||
-                        message.startsWith("API HTTP 429") || Regex("^API HTTP 5\\d\\d").containsMatchIn(message)
-                    if (!temporary || attempt == 3) { if (first == null) first = e; break }
-                    val until = System.currentTimeMillis() + delay
-                    while (System.currentTimeMillis() < until) { cancel.check(); Thread.sleep(500) }
-                    delay *= 2
+                    if (!stats.awaitRetry(e, attempt, cancel::check)) {
+                        if (first == null) first = e
+                        break
+                    }
                 }
             }
         }
@@ -1097,8 +1095,7 @@ object BookPreparation {
         val schema = when (kind) { CastCheck.Kind.MAIN -> CastPrompts.schema; CastCheck.Kind.VERIFY -> CastPrompts.verifySchema; CastCheck.Kind.LABELS -> CastPrompts.labelSchema }
         for (provider in source.providers) {
             if (provider in deadProviders) continue
-            var delay = 4000L
-            for (attempt in 1..3) {
+            for (attempt in 1..BookRequestStats.MAX_ATTEMPTS) {
                 cancel.check()
                 try {
                     stats.start(source.labelFor(provider), attempt, prompt.length, source.reasoningFor(provider, thinking, effort))
@@ -1133,11 +1130,10 @@ object BookPreparation {
                     if (message.startsWith("API HTTP 402")) deadProviders += provider
                     if (denied) { deadProviders += provider; if (first == null) first = e; break }
                     if (outage(e)) outageSeen = e
-                    val temporary = e is java.io.IOException || message.startsWith("LLM превышен лимит запроса") || message.startsWith("API HTTP 429") || Regex("^API HTTP 5\\d\\d").containsMatchIn(message)
-                    if (!temporary || attempt == 3) { if (first == null) first = e; break }
-                    val until = System.currentTimeMillis() + delay
-                    while (System.currentTimeMillis() < until) { cancel.check(); Thread.sleep(500) }
-                    delay *= 2
+                    if (!stats.awaitRetry(e, attempt, cancel::check)) {
+                        if (first == null) first = e
+                        break
+                    }
                 }
             }
         }

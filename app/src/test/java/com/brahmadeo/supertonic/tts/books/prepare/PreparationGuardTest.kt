@@ -25,6 +25,25 @@ class PreparationGuardTest {
         assertNull(PreparationGuard(0, Int.MAX_VALUE).check(1, initial))
     }
 
+    @Test fun realModelEventsPreventBookStallButNotConfiguredLimit() {
+        val guard = PreparationGuard(0, 0)
+        val limited = PreparationGuard(0, 30)
+        for (i in 0L..30L) {
+            val p = initial.copy(modelEvents = i)
+            assertNull(guard.check(i * MINUTE, p))
+            assertEquals(if (i == 30L) Stop.LIMIT else null, limited.check(i * MINUTE, p))
+        }
+        assertEquals(Stop.STALLED, guard.check(45 * MINUTE, initial.copy(modelEvents = 30)))
+    }
+
+    @Test fun allThreeIdleWindowsCanFinishBeforeTheBookStallGuard() {
+        val guard = PreparationGuard(0, 0)
+        for (t in 0L..1002L) {
+            val call = when { t < 334 -> 1; t < 672 -> 2; else -> 3 }
+            assertNull(guard.check(t * 1000, initial.copy(calls = call)))
+        }
+    }
+
     @Test fun identicalCallbacksCannotHideAStall() {
         for (minutes in listOf(0, 90)) {
             val guard = PreparationGuard(0, minutes)

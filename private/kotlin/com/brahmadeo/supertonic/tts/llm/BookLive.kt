@@ -1,6 +1,11 @@
 package com.brahmadeo.supertonic.tts.llm
 
-import kotlinx.coroutines.*
+import android.os.SystemClock
+import java.io.ByteArrayOutputStream
+import java.io.EOFException
+import java.io.InputStream
+import java.net.SocketTimeoutException
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONObject
@@ -14,7 +19,7 @@ internal data class BookLiveStatus(
     val progress: String get() = if (total > 0) "$unit: $done из $total · ${100L * done / total}%"
         else "Ответ: $chars зн."
     val notification: String get() = if (timeout == 0) phase else "$phase · $progress · ${seconds} с"
-    val detail: String get() = "Запрос: $seconds из $timeout с · событий: $events · без событий: $quiet с"
+    val detail: String get() = "Запрос: $seconds с · событий: $events · без событий: $quiet с (порог $timeout с)"
 
     companion object {
         fun parse(snapshot: JSONObject, model: String, inputChars: Int, id: String?): Pair<String, BookLiveStatus>? {
@@ -40,37 +45,87 @@ internal data class BookLiveStatus(
     }
 }
 
+/** Each line is a separate frame. Only a new event on this call can extend its idle window. */
+internal class CodexActivity(
+    private val now: () -> Long = { SystemClock.elapsedRealtime() },
+    private val onProgress: (JSONObject) -> Unit = {}
+) {
+    companion object {
+        // Allow the bridge to deliver its own idle error (300 s) before declaring the transport silent.
+        const val SILENCE_MS = 330_000
+        private const val MAX_FRAME = 512 * 1024
+    }
+
+    private var requestId: String? = null
+    private var events = 0L
+    @Volatile private var last = now()
+    fun silent() = now() - last >= SILENCE_MS
+
+    fun read(input: InputStream, checkCancelled: () -> Unit): JSONObject {
+        val frame = ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        while (true) {
+            checkCancelled()
+            val n = input.read(buffer)
+            checkCancelled()
+            if (silent()) throw SocketTimeoutException("Нет активности модели")
+            if (n < 0) throw EOFException("Сервер не прислал результат")
+            var start = 0
+            for (i in 0 until n) {
+                if (buffer[i] != 10.toByte()) continue
+                require(frame.size() + i - start <= MAX_FRAME) { "Слишком большой ответ" }
+                frame.write(buffer, start, i - start)
+                start = i + 1
+                if (frame.size() == 0) continue
+                val row = JSONObject(frame.toString("UTF-8"))
+                frame.reset()
+                if (row.has("error")) {
+                    val code = row.optJSONObject("error")?.optInt("code", 502) ?: 502
+                    throw IllegalStateException("API HTTP $code" + if (code == 504) ": нет активности модели" else "")
+                }
+                if (row.has("choices")) return row
+                val active = row.optJSONObject("active") ?: continue
+                val id = active.optString("id")
+                val count = active.optLong("events", 0L)
+                if (id.isBlank() || (requestId != null && id != requestId) || count <= events) continue
+                requestId = id
+                events = count
+                last = now()
+                onProgress(row)
+            }
+            require(frame.size() + n - start <= MAX_FRAME) { "Слишком большой ответ" }
+            frame.write(buffer, start, n - start)
+        }
+    }
+}
+
 internal object BookLive {
     private val current = MutableStateFlow<BookLiveStatus?>(null)
     val status = current.asStateFlow()
+    val activity = AtomicLong()
+    @Volatile private var observedAt = 0L
 
-    // Scoped to the blocking call, not the Activity. Cancelling the poller never retries or cancels the POST.
-    fun <T> during(model: String, inputChars: Int, read: () -> JSONObject, request: () -> T): T {
-        val poll = CoroutineScope(Dispatchers.IO).launch {
-            var id: String? = null
-            var misses = 0
-            delay(450)
-            while (isActive) {
-                val match = runCatching { BookLiveStatus.parse(read(), model, inputChars, id) }.getOrNull()
-                synchronized(current) {
-                    if (isActive) {
-                        if (match != null) {
-                            id = match.first
-                            misses = 0
-                            current.value = match.second
-                        } else if (++misses >= 2) {
-                            current.value = BookLiveStatus("Нет данных монитора. Ждём ответ LLM")
-                        }
-                    }
-                }
-                delay(2000)
+    // The response and its progress share the very same connection. No polling, text or keys in UI state.
+    fun <T> during(model: String, inputChars: Int, now: () -> Long = { SystemClock.elapsedRealtime() },
+                   request: (CodexActivity) -> T): T {
+        observedAt = now()
+        current.value = BookLiveStatus("Ожидание первого события модели", timeout = CodexActivity.SILENCE_MS / 1000)
+        val frames = CodexActivity(now) { row ->
+            activity.incrementAndGet()
+            BookLiveStatus.parse(row, model, inputChars, null)?.second?.let {
+                observedAt = now()
+                current.value = it
             }
         }
         try {
-            return request()
+            return request(frames)
         } finally {
-            poll.cancel()
-            synchronized(current) { current.value = null }
+            current.value = null
         }
+    }
+
+    fun elapsed(status: BookLiveStatus, tick: Long): BookLiveStatus {
+        val delta = ((tick - observedAt).coerceAtLeast(0) / 1000).toInt()
+        return status.copy(seconds = status.seconds + delta, quiet = status.quiet + delta)
     }
 }

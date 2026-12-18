@@ -11,7 +11,7 @@ internal class PreparationGuard(private val started: Long, private val minutes: 
     }
 
     // Do not include elapsed time, notification refreshes or the timestamp of a repeated callback.
-    data class Progress(val stage: String, val done: Int, val sounds: String, val responses: Long)
+    data class Progress(val stage: String, val done: Int, val sounds: String, val responses: Long, val modelEvents: Long = 0, val calls: Int = 0)
     enum class Stop { LIMIT, STALLED }
     private var last: Progress? = null
     private var advanced = started
