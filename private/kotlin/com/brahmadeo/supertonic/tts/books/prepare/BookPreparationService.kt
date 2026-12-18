@@ -11,6 +11,9 @@ import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import com.brahmadeo.supertonic.tts.BooksActivity
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.combine
+import com.brahmadeo.supertonic.tts.llm.BookLive
+import com.brahmadeo.supertonic.tts.llm.BookLiveStatus
 
 /** Dedicated foreground service: long preparation does not depend on an Activity or the screen.
  * Android can redeliver the document intent after reclaiming the process; completed cloud responses
@@ -38,10 +41,10 @@ class BookPreparationService : Service() {
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Skaz:BookPreparation").apply { setReferenceCounted(false); acquire(20 * PreparationGuard.MINUTE) }
         if (!keepAlive) { keepAlive = true; com.brahmadeo.supertonic.tts.utils.SilentKeepAlive.start() }
         if (observer == null) observer = scope.launch {
-            BookPreparation.state.collect { state ->
+            BookPreparation.state.combine(BookLive.status) { state, live -> state to live }.collect { (state, live) ->
                 // StateFlow keeps only the latest state: one update a second, under Android's 5/s limit
                 // (above it the system drops updates and the notification lags behind).
-                if (state.running) { manager.notify(4207, notification(state)); delay(1000) }
+                if (state.running) { manager.notify(4207, notification(state, live)); delay(1000) }
             }
         }
         BookPreparation.execute(this, uri, intent.getBooleanExtra("thinking", true), intent.getBooleanExtra("replies", true),
@@ -79,13 +82,18 @@ class BookPreparationService : Service() {
         return START_REDELIVER_INTENT
     }
 
-    private fun notification(state: BookPreparation.State): android.app.Notification {
+    private fun notification(state: BookPreparation.State, live: BookLiveStatus? = null): android.app.Notification {
         val open = PendingIntent.getActivity(this, 0, Intent(this, BooksActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val stop = PendingIntent.getService(this, 0, Intent(this, BookPreparationService::class.java).setAction("stop"), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val current = live?.takeUnless { state.stage.startsWith("Остановка") }
+        val text = current?.notification ?: state.stage
+        val total = current?.total ?: state.total
+        val done = current?.done ?: state.done
         return NotificationCompat.Builder(this, "book_preparation").setSmallIcon(android.R.drawable.stat_sys_download)
-            .setContentTitle("Skaz: подготовка книги").setContentText(state.stage)
+            .setContentTitle("Skaz: подготовка книги").setContentText(text)
+            .apply { if (current != null) setStyle(NotificationCompat.BigTextStyle().bigText("${state.stage}\n$text")) }
             .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true)
-            .setProgress(state.total, state.done, state.total == 0)
+            .setProgress(total, done, total == 0)
             .addAction(android.R.drawable.ic_media_pause, "Остановить", stop).build()
     }
     override fun onTimeout(startId: Int, fgsType: Int) { BookPreparation.stopWithReason("Android ограничил время фоновой работы.", cancellation); stopSelf() }

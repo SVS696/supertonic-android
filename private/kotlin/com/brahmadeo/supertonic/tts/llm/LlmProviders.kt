@@ -294,7 +294,15 @@ object LlmProviders {
                         .put("json_schema", JSONObject().put("name", "book").put("schema", responseSchema)))
                     body.put("skaz_timeout_ms", remaining())
                 }
-                return DeepSeekApi.content(http(url, c.customKey, body, deadlineMs = remaining(), cancellation = cancellation, allowHttp = true))
+                fun submit() = DeepSeekApi.content(http(url, c.customKey, body,
+                    deadlineMs = remaining(), cancellation = cancellation, allowHttp = true))
+                if (cancellation?.usage == null || !c.customModel.startsWith("codex/")) return submit()
+                val statusUrl = OpenAiCompatApi.url(c.customEndpoint, "/status")
+                val chars = system.codePointCount(0, system.length) + prompt.codePointCount(0, prompt.length)
+                return BookLive.during(c.customModel, chars, read = {
+                    cancellation.check()
+                    http(statusUrl, c.customKey, deadlineMs = 2500, allowHttp = true)
+                }, request = ::submit)
             }
             // Новые модели OpenAI на max_tokens отвечают 400: повторяем с max_completion_tokens. Сервер, который
             // не знает поля reasoning_effort, тоже отвечает 400: тогда повторяем без этого поля.

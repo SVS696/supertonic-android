@@ -30,6 +30,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import com.brahmadeo.supertonic.tts.books.cloud.CloudBookSync
 import com.brahmadeo.supertonic.tts.books.cloud.CloudLibrarySettings
 import com.brahmadeo.supertonic.tts.books.cloud.CloudLibraryClient
+import com.brahmadeo.supertonic.tts.llm.BookLive
 import com.brahmadeo.supertonic.tts.llm.VoicePreview
 import com.brahmadeo.supertonic.tts.llm.VoiceRole
 import com.brahmadeo.supertonic.tts.ui.VoiceRoleChoice
@@ -244,10 +245,15 @@ class BooksActivity : ComponentActivity() {
                         }
                     }
                 }
+                val pageScroll = rememberScrollState()
+                LaunchedEffect(preparation.running) {
+                    if (preparation.running) pageScroll.scrollTo(0)
+                }
                 Surface(Modifier.fillMaxSize()) {
-                    Column(Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState()).padding(20.dp),
+                    Column(Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(pageScroll).padding(20.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp)) {
                         Text("Книги с голосами персонажей", style = MaterialTheme.typography.headlineMedium)
+                        if (preparation.running) PreparationProgress(preparation, elapsedSeconds)
                         ElevatedCard(Modifier.fillMaxWidth()) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Text("Подготовить книгу", style = MaterialTheme.typography.titleLarge)
@@ -404,23 +410,7 @@ class BooksActivity : ComponentActivity() {
                                     message = if (ok) "Кэш подготовки очищен" else "Сейчас идёт подготовка; очистите после неё"
                                 } }) { Text("Очистить кэш подготовки") }
                                 if (preparation.running) {
-                                    // Read with elapsedSeconds, so it is recomposed every second.
-                                    val waiting = elapsedSeconds.let { ((System.currentTimeMillis() - preparation.stageAt) / 1000).coerceAtLeast(0) }
-                                    Text(preparation.stage + if (waiting >= 5) " · ${waiting / 60}:${"%02d".format(waiting % 60)}" else "")
-                                    val requests by BookPreparation.requests.collectAsState()
-                                    if (requests.isNotBlank()) Text(requests, style = MaterialTheme.typography.bodySmall)
-                                    val usage = com.brahmadeo.supertonic.tts.llm.LlmProviders.bookUsage()
-                                    if (usage.isNotBlank()) Text(usage, style = MaterialTheme.typography.bodySmall)
-                                    if (preparation.sounds.isNotEmpty()) Text("Параллельно: " + preparation.sounds, style = MaterialTheme.typography.bodySmall)
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                                        Text("Прошло: ${elapsedSeconds / 60} мин ${elapsedSeconds % 60} с", style = MaterialTheme.typography.bodySmall)
-                                    }
-                                    if (preparation.total > 0) {
-                                        LinearProgressIndicator(progress = { preparation.done.toFloat() / preparation.total }, modifier = Modifier.fillMaxWidth())
-                                        Text("Готово: ${preparation.done}/${preparation.total}", style = MaterialTheme.typography.bodySmall)
-                                    } else LinearProgressIndicator(Modifier.fillMaxWidth())
-                                    OutlinedButton(onClick = BookPreparation::stop) { Text("Остановить") }
+                                    Text("Подготовка идёт. Прогресс — в начале экрана.", style = MaterialTheme.typography.bodySmall)
                                 } else if (nightQueue) Button(enabled = !busy, onClick = { queuePicker.launch(arrayOf("application/epub+zip", "application/x-fictionbook+xml", "application/xml", "text/xml", "application/zip", "*/*")) }) { Text("Добавить книги в очередь") }
                                 else Button(enabled = !busy, onClick = { epubPicker.launch(arrayOf("application/epub+zip", "application/x-fictionbook+xml", "application/xml", "text/xml", "application/zip", "*/*")) }) { Text("Выбрать книгу") }
                                 if (preparation.message.isNotBlank()) Text(preparation.message)
@@ -734,6 +724,40 @@ class BooksActivity : ComponentActivity() {
             }
         }
         if (preview.message.isNotBlank()) Text(preview.message, style = MaterialTheme.typography.bodySmall)
+    }
+
+    @Composable private fun PreparationProgress(state: BookPreparation.State, elapsed: Long) {
+        val status by BookLive.status.collectAsState()
+        val live = status?.takeUnless { state.stage.startsWith("Остановка") }
+        val requests by BookPreparation.requests.collectAsState()
+        ElevatedCard(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(state.stage, style = MaterialTheme.typography.titleMedium)
+                if (live != null) {
+                    Text(live.phase, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleSmall)
+                    if (live.total > 0) {
+                        LinearProgressIndicator(progress = { live.done.toFloat() / live.total }, modifier = Modifier.fillMaxWidth())
+                        Text(live.progress, style = MaterialTheme.typography.titleMedium)
+                        Text("В текущем ответе, не во всей книге", style = MaterialTheme.typography.bodySmall)
+                    } else LinearProgressIndicator(Modifier.fillMaxWidth())
+                    if (live.timeout > 0) {
+                        Text("Ответ: ${live.chars} зн. · ${live.detail}", style = MaterialTheme.typography.bodySmall)
+                    }
+                } else if (state.total > 0) {
+                    LinearProgressIndicator(progress = { state.done.toFloat() / state.total }, modifier = Modifier.fillMaxWidth())
+                    Text("Готово на этапе: ${state.done}/${state.total}", style = MaterialTheme.typography.bodySmall)
+                } else LinearProgressIndicator(Modifier.fillMaxWidth())
+                if (requests.isNotBlank()) Text(requests, style = MaterialTheme.typography.bodySmall)
+                val usage = com.brahmadeo.supertonic.tts.llm.LlmProviders.bookUsage()
+                if (usage.isNotBlank()) Text(usage, style = MaterialTheme.typography.bodySmall)
+                if (state.sounds.isNotEmpty()) Text("Параллельно: " + state.sounds, style = MaterialTheme.typography.bodySmall)
+                Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("Прошло: ${elapsed / 60} мин ${elapsed % 60} с", style = MaterialTheme.typography.bodySmall)
+                    OutlinedButton(onClick = BookPreparation::stop) { Text("Остановить") }
+                }
+            }
+        }
     }
 
     @Composable private fun BookToggle(label: String, checked: Boolean, change: (Boolean) -> Unit) {
