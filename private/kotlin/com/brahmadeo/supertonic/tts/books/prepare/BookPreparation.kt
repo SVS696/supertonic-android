@@ -155,7 +155,7 @@ object BookPreparation {
     val state = mutable.asStateFlow()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var job: Job? = null
-    private var cancellation: LlmProviders.CloudCancellation? = null
+    @Volatile private var cancellation: LlmProviders.CloudCancellation? = null
 
     /** Мобильная сеть: большие загрузки и локальные модели на ней не запускаем. */
     private fun metered(ctx: Context): Boolean = runCatching {
@@ -194,6 +194,7 @@ object BookPreparation {
         // A queued book is a file of the app (no permission to keep).
         if (uri.scheme != "file") ctx.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
         stopReason = ""
+        cancellation = LlmProviders.CloudCancellation()
         pendingSource = source
         mutable.value = State(running = true, stage = "Копирование книги", startedAt = System.currentTimeMillis())
         try {
@@ -201,7 +202,7 @@ object BookPreparation {
             ContextCompat.startForegroundService(ctx, Intent(ctx, BookPreparationService::class.java)
                 .apply { if (uri.scheme == "file") putExtra("queue_file", uri.path) else setData(uri) }.putExtra("thinking", source.thinking).putExtra("replies", replies).putExtra("replies_for", repliesFor).putExtra("smart", smart).putExtra("scenes", scenes).putExtra("text", text).putExtra("sounds", withSounds).putExtra("designed_voices", designedVoices))
         } catch (t: Exception) {
-            pendingSource = null; mutable.value = State(message = "Не удалось запустить фоновую подготовку; откройте Skaz и повторите.")
+            pendingSource = null; cancellation = null; mutable.value = State(message = "Не удалось запустить фоновую подготовку; откройте Skaz и повторите.")
             throw t
         }
         return true
@@ -549,11 +550,17 @@ object BookPreparation {
                     // Разметка реплик уже готовой книги не ставится в очередь: её просто запускают снова.
                     paused = if (repliesFor >= 0) null else runCatching { BookQueue.pause(ctx, uri, temp, replies, smart, scenes, text, thinking, p.reason, designedVoices, withSounds) }
                         .onFailure { report(ctx, it) }.getOrNull()
-                    mutable.value = State(message = if (paused != null)
-                        "Пауза: облако недоступно (${p.reason}). Готовые ответы сохранены; подготовка продолжится сама " +
-                            "в ${java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(paused!!.resumeAt))} " +
-                            "или кнопкой «Продолжить сейчас»."
-                        else "Облако недоступно (${p.reason}). Готовые ответы сохранены; выберите книгу снова позже.")
+                    // Stop may arrive while pause() copies an entire book to the queue.
+                    synchronized(cancel) {
+                        stopped = cancel.isCancelled
+                        mutable.value = State(message = when {
+                            stopped -> stoppedMessage()
+                            paused != null -> "Пауза: облако недоступно (${p.reason}). Готовые ответы сохранены; подготовка продолжится сама " +
+                                "в ${java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(paused!!.resumeAt))} " +
+                                "или кнопкой «Продолжить сейчас»."
+                            else -> "Облако недоступно (${p.reason}). Готовые ответы сохранены; выберите книгу снова позже."
+                        })
+                    }
                 }
             } catch (e: CacheWriteFailure) {
                 stopped = true
@@ -575,7 +582,8 @@ object BookPreparation {
                     ctx.stopService(Intent(ctx, BookPreparationService::class.java))
                     job = null; cancellation = null
                 }
-                BookQueue.finished(ctx, uri, mutable.value.bookId != null, paused = paused != null, stopped = stopped)
+                val queueUri = paused?.let { Uri.fromFile(it.file) } ?: uri
+                BookQueue.finished(ctx, queueUri, mutable.value.bookId != null, paused = paused != null, stopped = stopped)
             }
         }.also { it.start() }
     }
@@ -661,15 +669,19 @@ object BookPreparation {
     fun pauseOr(e: Exception): Exception = if (e !is CloudPause && outage(e))
         CloudPause(if (e.message.orEmpty().startsWith("API HTTP")) safeError(e) else e.javaClass.simpleName, e) else e
 
-    fun stop() = stopWithReason("")
+    fun stop() = stopWithReason("", cancellation)
 
-    @Synchronized internal fun stopWithReason(reason: String) {
-        if (!mutable.value.running || cancellation?.isCancelled == true) return
-        stopReason = reason
-        mutable.value = mutable.value.copy(stage = "Остановка… $reason".trimEnd())
-        if (cancellation == null) cancellation = LlmProviders.CloudCancellation()
-        cancellation?.cancel()
-        // Disconnect only our HTTP requests; do not cancel foreground-service cleanup.
+    // Never wait on the package import lock or on a blocking HTTP disconnect from Android's main thread.
+    internal fun stopWithReason(reason: String, run: LlmProviders.CloudCancellation?) {
+        if (run == null) return
+        synchronized(run) {
+            val state = mutable.value
+            if (run !== cancellation || !state.running || run.isCancelled) return
+            stopReason = reason
+            run.requestStop()
+            mutable.compareAndSet(state, state.copy(stage = "Остановка… $reason".trimEnd()))
+        }
+        scope.launch { run.cancel() }
     }
 
     /** «Разметка реплик»: the role request over the dialogue paragraphs, without thinking (one sentence of roles per

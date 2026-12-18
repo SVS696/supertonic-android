@@ -43,6 +43,17 @@ class PreparationGuardTest {
         assertEquals(Stop.STALLED, guard.check(71 * MINUTE, audio))
     }
 
+    @Test fun cancellationIsImmediateAndLimitedToOneRun() {
+        val old = com.brahmadeo.supertonic.tts.llm.LlmProviders.CloudCancellation()
+        val next = com.brahmadeo.supertonic.tts.llm.LlmProviders.CloudCancellation()
+        old.requestStop()
+        assertTrue(old.isCancelled)
+        assertTrue(runCatching { old.check() }.exceptionOrNull() is java.util.concurrent.CancellationException)
+        old.cancel()
+        next.check()
+        assertFalse(next.isCancelled)
+    }
+
     @Test fun onlyCachedAndAcceptedRepliesCountAsCompleted() {
         val stats = BookRequestStats()
         stats.start("model", 1, 150, "low")

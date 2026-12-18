@@ -77,7 +77,8 @@ object LlmProviders {
         val isCancelled: Boolean get() = cancelled
         fun attach(connection: HttpURLConnection) { connections.add(connection); if (cancelled) { connection.disconnect(); check() } }
         fun detach(connection: HttpURLConnection) { connections.remove(connection) }
-        fun cancel() { cancelled = true; connections.forEach { runCatching { it.disconnect() } } }
+        fun requestStop() { cancelled = true }
+        fun cancel() { requestStop(); connections.forEach { runCatching { it.disconnect() } } }
     }
     @Volatile private var bookTokens = BookTokenUsage()
     internal fun resetBookUsage(scope: CloudCancellation) { bookTokens = BookTokenUsage(); scope.usage = bookTokens }

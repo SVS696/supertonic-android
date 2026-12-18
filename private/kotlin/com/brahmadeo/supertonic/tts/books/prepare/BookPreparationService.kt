@@ -65,7 +65,7 @@ class BookPreparationService : Service() {
                     null -> null
                 }
                 if (reason != null) {
-                    BookPreparation.stopWithReason(reason)
+                    BookPreparation.stopWithReason(reason, cancellation)
                     break
                 }
                 // A finite lease also protects the battery if the main loop itself locks up.
@@ -88,9 +88,9 @@ class BookPreparationService : Service() {
             .setProgress(state.total, state.done, state.total == 0)
             .addAction(android.R.drawable.ic_media_pause, "Остановить", stop).build()
     }
-    override fun onTimeout(startId: Int, fgsType: Int) { BookPreparation.stopWithReason("Android ограничил время фоновой работы."); stopSelf() }
+    override fun onTimeout(startId: Int, fgsType: Int) { BookPreparation.stopWithReason("Android ограничил время фоновой работы.", cancellation); stopSelf() }
     override fun onDestroy() {
-        cancellation?.cancel()
+        BookPreparation.stopWithReason("Служба подготовки остановлена.", cancellation)
         scope.cancel()
         if (wake?.isHeld == true) wake?.release()
         if (keepAlive) { keepAlive = false; com.brahmadeo.supertonic.tts.utils.SilentKeepAlive.stop() }
