@@ -399,6 +399,7 @@ object BookPreparation {
                                     tmp.writeText(com.brahmadeo.supertonic.tts.gliner.GlinerEntities.rawJson(raws).toString())
                                     check(tmp.renameTo(File(rawDir, "block-$block.json"))) { "rename gliner block" }
                                     rawDir.setLastModified(System.currentTimeMillis())
+                                    PreparationCache.changed()
                                 }.onFailure { report(ctx, it) }
                             }
                         }
@@ -450,6 +451,7 @@ object BookPreparation {
                                 val tmp = File(glinerDir, "result.json.tmp")
                                 tmp.writeText(com.brahmadeo.supertonic.tts.gliner.GlinerEntities.cacheJson(found).toString())
                                 check(tmp.renameTo(glinerFile)) { "rename gliner cache" }
+                                PreparationCache.changed()
                             }.onFailure { report(ctx, it) }
                             com.brahmadeo.supertonic.tts.utils.DiagLog.i("BookPrep",
                                 "Персонажи и места (локально): персонажей ${found.persons.size}, мест ${found.places.size}, " +
@@ -675,17 +677,16 @@ object BookPreparation {
     @Synchronized fun expireCache(ctx: Context) {
         if (mutable.value.running) return
         val limit = System.currentTimeMillis() - CACHE_DAYS * 24L * 60 * 60 * 1000
-        cacheRoot(ctx).listFiles()?.filter { it.isDirectory && it.lastModified() < limit }?.forEach { it.deleteRecursively() }
+        cacheRoot(ctx).listFiles()?.filter { it.isDirectory && it.lastModified() < limit }?.forEach {
+            it.deleteRecursively()
+            PreparationCache.changed()
+        }
     }
-
-    /** Размер кэша в байтах (для экрана книг). */
-    fun cacheBytes(ctx: Context): Long = cacheRoot(ctx).walkTopDown().filter { it.isFile }.sumOf { it.length() }
 
     /** «Очистить кэш подготовки»: например, после смены промптов. Не во время подготовки. */
     @Synchronized fun clearCache(ctx: Context): Boolean {
         if (mutable.value.running) return false
-        cacheRoot(ctx).deleteRecursively()
-        return true
+        return cacheRoot(ctx).deleteRecursively().also { PreparationCache.changed() }
     }
 
     /** Раньше удаление книги стирало кэш всех книг. Теперь кэш живёт [CACHE_DAYS] дней; здесь только чистим устаревшее. */
@@ -937,6 +938,7 @@ object BookPreparation {
         try {
             tmp.writeText(answer)
             check(tmp.renameTo(file))
+            PreparationCache.changed()
         } catch (e: Exception) {
             throw CacheWriteFailure(e)
         } finally { tmp.delete() }

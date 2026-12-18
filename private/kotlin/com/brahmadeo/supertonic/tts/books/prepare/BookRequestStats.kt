@@ -22,7 +22,7 @@ internal class BookRequestStats {
     }
 
     private fun show(detail: String) {
-        current.value = "Состав и разметка: запросов $sent · из кэша $hits · знаков на входе $inputChars\n$detail$lastFailure"
+        current.value = "Состав и разметка: запросов $sent · из кэша $hits · записано ${completed - hits} · знаков на входе $inputChars\n$detail$lastFailure"
     }
 
     fun cached() {

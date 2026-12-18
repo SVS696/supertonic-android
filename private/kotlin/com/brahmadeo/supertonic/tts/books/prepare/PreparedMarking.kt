@@ -99,6 +99,7 @@ object PreparedMarking {
             val tmp = File(folder, "${cache.name}.tmp")
             tmp.writeText(prepared.joinToString("\n") { it.replace("\n", " ") })
             if (!tmp.renameTo(cache)) { tmp.copyTo(cache, overwrite = true); tmp.delete() }
+            PreparationCache.changed()
         }
         return prepared
     }
@@ -122,6 +123,7 @@ object PreparedMarking {
             val tmp = File(folder, "${cache.name}.tmp")
             tmp.writeText(prepared.joinToString("\n") { it.replace("\n", " ") })
             if (!tmp.renameTo(cache)) { tmp.copyTo(cache, overwrite = true); tmp.delete() }
+            PreparationCache.changed()
         }
         return prepared
     }

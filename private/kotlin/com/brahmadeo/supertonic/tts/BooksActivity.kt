@@ -25,6 +25,8 @@ import com.brahmadeo.supertonic.tts.books.BookVoiceRef
 import com.brahmadeo.supertonic.tts.books.BookVoiceCatalog
 import com.brahmadeo.supertonic.tts.books.prepare.BookPreparation
 import com.brahmadeo.supertonic.tts.books.prepare.BookQueue
+import com.brahmadeo.supertonic.tts.books.prepare.PreparationCache
+import androidx.lifecycle.repeatOnLifecycle
 import com.brahmadeo.supertonic.tts.books.prepare.BookCloudPolicy
 import com.brahmadeo.supertonic.tts.books.prepare.PreparationGuard
 import androidx.compose.foundation.text.KeyboardOptions
@@ -128,13 +130,23 @@ class BooksActivity : ComponentActivity() {
                 var textOn by remember { mutableStateOf(prepPrefs.getBoolean("text", false)) }
                 var nightQueue by remember { mutableStateOf(com.brahmadeo.supertonic.tts.books.prepare.BookQueue.nightOn(this@BooksActivity)) }
                 val queue by com.brahmadeo.supertonic.tts.books.prepare.BookQueue.entries.collectAsState()
-                var prepCacheBytes by remember { mutableStateOf(0L) }
+                var cache by remember { mutableStateOf<PreparationCache?>(null) }
+                LaunchedEffect(preparation.running) {
+                    lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+                        PreparationCache.changes.collect {
+                            cache = withContext(Dispatchers.IO) {
+                                PreparationCache.read(BookPreparation.cacheRoot(this@BooksActivity))
+                            }
+                            // Conflate bursts of small writes instead of walking the directory for every reply.
+                            if (preparation.running) kotlinx.coroutines.delay(5000L)
+                        }
+                    }
+                }
                 LaunchedEffect(Unit) { withContext(Dispatchers.IO) {
                     com.brahmadeo.supertonic.tts.books.prepare.BookQueue.refresh(this@BooksActivity)
                     // Кэш подготовки живёт 14 дней; книги на паузе продолжатся по таймеру (и после перезагрузки).
                     com.brahmadeo.supertonic.tts.books.prepare.BookPreparation.expireCache(this@BooksActivity)
                     com.brahmadeo.supertonic.tts.books.prepare.BookResumeJob.schedule(this@BooksActivity)
-                    prepCacheBytes = com.brahmadeo.supertonic.tts.books.prepare.BookPreparation.cacheBytes(this@BooksActivity)
                 } }
                 var pendingSource by remember { mutableStateOf<BookPreparation.Source?>(null) }
                 var pendingUris by remember { mutableStateOf(emptyList<Uri>()) }
@@ -316,7 +328,7 @@ class BooksActivity : ComponentActivity() {
                     Column(Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(pageScroll).padding(20.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp)) {
                         Text("Книги с голосами персонажей", style = MaterialTheme.typography.headlineMedium)
-                        if (preparation.running) PreparationProgress(preparation, elapsedSeconds)
+                        if (preparation.running) PreparationProgress(preparation, elapsedSeconds, cache)
                         else if (preparation.message.isNotBlank()) Text(preparation.message)
                         ElevatedCard(Modifier.fillMaxWidth()) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -471,14 +483,13 @@ class BooksActivity : ComponentActivity() {
                                             message = "Не удалось начать: проверьте облачную LLM в настройках." else allowBackground()
                                     }) { Text("Подготовить очередь сейчас") }
                                 }
-                                Text("Кэш подготовки: ${"%.1f".format(prepCacheBytes / 1048576.0)} МБ. Ответы LLM хранятся " +
+                                Text((cache?.label ?: "Кэш подготовки: считаю…") + ". Ответы LLM хранятся " +
                                     "${com.brahmadeo.supertonic.tts.books.prepare.BookPreparation.CACHE_DAYS} дней и после удаления книги: " +
                                     "при смене сервера готовые ответы на те же запросы используются повторно. Чтобы полностью пересчитать разметку, очистите кэш.",
                                     style = MaterialTheme.typography.bodySmall)
-                                if (!preparation.running && prepCacheBytes > 0) OutlinedButton(onClick = { scope.launch {
+                                if (!preparation.running && (cache?.files ?: 0) > 0) OutlinedButton(onClick = { scope.launch {
                                     val ok = withContext(Dispatchers.IO) { com.brahmadeo.supertonic.tts.books.prepare.BookPreparation.clearCache(this@BooksActivity) }
-                                    if (ok) prepCacheBytes = 0L
-                                    message = if (ok) "Кэш подготовки очищен" else "Сейчас идёт подготовка; очистите после неё"
+                                    message = if (ok) "Кэш подготовки очищен" else "Кэш не очищен полностью. Дождитесь окончания подготовки и повторите."
                                 } }) { Text("Очистить кэш подготовки") }
                                 if (preparation.running) {
                                     Text("Подготовка идёт. Прогресс — в начале экрана.", style = MaterialTheme.typography.bodySmall)
@@ -796,7 +807,7 @@ class BooksActivity : ComponentActivity() {
         if (preview.message.isNotBlank()) Text(preview.message, style = MaterialTheme.typography.bodySmall)
     }
 
-    @Composable private fun PreparationProgress(state: BookPreparation.State, elapsed: Long) {
+    @Composable private fun PreparationProgress(state: BookPreparation.State, elapsed: Long, cache: PreparationCache?) {
         val stageSeconds = remember(elapsed, state.stageAt) {
             ((android.os.SystemClock.elapsedRealtime() - state.stageAt) / 1000).coerceAtLeast(0)
         }
@@ -828,6 +839,7 @@ class BooksActivity : ComponentActivity() {
                     Text("$caption: ${state.done}/${state.total}", style = MaterialTheme.typography.bodySmall)
                 }
                 if (requests.isNotBlank()) Text(requests, style = MaterialTheme.typography.bodySmall)
+                cache?.let { Text(it.label, style = MaterialTheme.typography.bodySmall) }
                 val usage = com.brahmadeo.supertonic.tts.llm.LlmProviders.bookUsage()
                 if (usage.isNotBlank()) Text(usage, style = MaterialTheme.typography.bodySmall)
                 if (state.sounds.isNotEmpty()) Text("Параллельно: " + state.sounds, style = MaterialTheme.typography.bodySmall)

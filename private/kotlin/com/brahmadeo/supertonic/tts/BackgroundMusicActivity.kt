@@ -3,6 +3,8 @@ package com.brahmadeo.supertonic.tts
 import android.os.Bundle
 import android.util.Log
 import androidx.activity.ComponentActivity
+import androidx.lifecycle.repeatOnLifecycle
+import com.brahmadeo.supertonic.tts.books.prepare.PreparationCache
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -431,7 +433,7 @@ class BackgroundMusicActivity : ComponentActivity() {
                             "Основная база. Короткие реальные записи; если подходящей нет — старая база, когда она включена, затем генератор.", busy)
                         RealBankControls("scenes", "Фон локаций: реальные записи",
                             "Лес, улица, помещения и другая обстановка. Готовый фон используется первым, его длительность сохраняется. Если подходящего нет — генератор телефона.", busy)
-                        FreesoundControls(busy)
+                        FreesoundControls(busy, creating.running, this@BackgroundMusicActivity)
                         var bankCount by remember { mutableStateOf(com.brahmadeo.supertonic.tts.ambience.SoundBank.size(this@BackgroundMusicActivity)) }
                         var bankBusy by remember { mutableStateOf(false) }
                         var bankNote by remember { mutableStateOf("") }
@@ -843,14 +845,14 @@ private fun RealBankControls(channel: String, title: String, description: String
 }
 
 @Composable
-private fun FreesoundControls(busy: Boolean) {
+private fun FreesoundControls(busy: Boolean, creating: Boolean, owner: ComponentActivity) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val prefs = remember { context.getSharedPreferences("SupertonicPrefs", 0) }
     var enabled by remember { mutableStateOf(com.brahmadeo.supertonic.tts.ambience.FreesoundSettings.enabled(context)) }
     var key by remember { mutableStateOf(com.brahmadeo.supertonic.tts.ambience.FreesoundSettings.key(context)) }
     var note by remember { mutableStateOf("") }
     var cacheLimit by remember { mutableIntStateOf(com.brahmadeo.supertonic.tts.ambience.SoundCache.limitGb(context)) }
-    var cacheBytes by remember { mutableLongStateOf(0L) }
+    var cacheBytes by remember { mutableLongStateOf(-1L) }
     val scope = rememberCoroutineScope()
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
         Text("Добирать звуки из онлайн-базы Freesound", modifier = Modifier.weight(1f))
@@ -887,9 +889,16 @@ private fun FreesoundControls(busy: Boolean) {
         if (key.isBlank()) Text("Введите и сохраните ключ для онлайн-поиска.", style = MaterialTheme.typography.bodySmall)
         Text("Используются HQ MP3-превью, затем AAC и выравнивание громкости. Авторство и лицензия сохраняются в общем индексе. Общий кэш показан ниже.", style = MaterialTheme.typography.bodySmall)
     }
-    LaunchedEffect(Unit) { cacheBytes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-        com.brahmadeo.supertonic.tts.ambience.SoundCache.bytes(context)
-    } }
+    LaunchedEffect(creating) {
+        owner.lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+            do {
+                cacheBytes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    com.brahmadeo.supertonic.tts.ambience.SoundCache.bytes(context)
+                }
+                if (creating) kotlinx.coroutines.delay(10000L)
+            } while (creating)
+        }
+    }
     Text("Кэш звуков: до $cacheLimit ГБ", style = MaterialTheme.typography.titleSmall)
     Slider(value = cacheLimit.toFloat(), onValueChange = { cacheLimit = it.roundToInt().coerceIn(1, 50) },
         valueRange = 1f..50f, steps = 48, enabled = !busy, onValueChangeFinished = {
@@ -898,7 +907,7 @@ private fun FreesoundControls(busy: Boolean) {
                 cacheBytes = com.brahmadeo.supertonic.tts.ambience.SoundCache.bytes(context)
             } }
         })
-    Text("Занято: ${cacheBytes / 1024 / 1024} МБ. Общий лимит скачанных звуков и обработанных вариантов. " +
+    Text("Занято: ${if (cacheBytes < 0) "считаю…" else PreparationCache.size(cacheBytes)}. Общий лимит скачанных звуков и обработанных вариантов. " +
         "Давно не использованные записи удаляются первыми, после окончания подготовки. Звуки готовых книг сохраняются.",
         style = MaterialTheme.typography.bodySmall)
     if (note.isNotBlank()) Text(note, style = MaterialTheme.typography.bodySmall)

@@ -131,7 +131,7 @@ internal object BookNameStress {
                 outageSeen?.let { throw it }
                 throw first ?: IllegalStateException("LLM не вернула ответ")
             }
-            answer.also { runCatching { cacheFile.writeText(it) } }
+            answer.also { runCatching { cacheFile.writeText(it); PreparationCache.changed() } }
         }
         val start = raw.indexOf('{'); val end = raw.lastIndexOf('}')
         if (start < 0 || end <= start) return emptyMap()
