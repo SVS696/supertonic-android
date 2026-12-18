@@ -77,6 +77,14 @@ object AmbienceBook {
     private fun readManifest(context: Context, sha: String): JSONObject =
         runCatching { JSONObject(manifest(context, sha).readText()) }.getOrDefault(JSONObject())
 
+    private fun saveManifest(file: File, data: JSONObject) {
+        val temp = File.createTempFile("sounds-", ".tmp", file.parentFile)
+        try {
+            temp.writeText(data.toString())
+            check(temp.renameTo(file)) { "Не удалось сохранить список звуков" }
+        } finally { temp.delete() }
+    }
+
     /** One clip to make: [file] in the book's ambience folder, from [prompt]; [id]/[recipe] go into sounds.json. */
     class Job(val file: String, val prompt: String, val seconds: Float, val seed: Long, val id: String, val recipe: String, val label: String,
               /** Made by the music model («Музыка по настроению»). */
@@ -364,19 +372,19 @@ object AmbienceBook {
         known.optString(PORTABLE_KEY).takeIf { it.isNotEmpty() }?.let { sig ->
             if (sig == portableSignature(scenes)) return
             known.remove(PORTABLE_KEY)
-            runCatching { manifest(context, sha).writeText(known.toString()) }
+            runCatching { saveManifest(manifest(context, sha), known) }
         }
         // Версия базы звуков, с которой книга сверена (для новых клипов при генерации); свои клипы книги она не трогает.
         val bank = SoundBank.version(context)
         if (!known.has("bank")) {
             // Книги до этой версии отметки не хранили (и очистка их звуков не видела): берём их клипы как есть.
             known.put("bank", bank)
-            runCatching { manifest(context, sha).writeText(known.toString()) }
+            runCatching { saveManifest(manifest(context, sha), known) }
         } else if (known.optInt("bank", 1) != bank) {
             // Звуки готовой книги — её собственные и автономные (они же уходят в файл .mytts-book): новая версия базы
             // их не меняет. Свежие клипы книга получит при новой подготовке или по «Создать фоновые звуки».
             known.put("bank", bank)
-            runCatching { manifest(context, sha).writeText(known.toString()) }
+            runCatching { saveManifest(manifest(context, sha), known) }
         }
         // Обработка клипов сменилась: раньше варианты места набирались из РАЗНЫХ записей (амбар звучал попеременно
         // ночным полем и птицами), а уровень у фона, музыки и событий был разный. Старые клипы книги не годятся.
@@ -387,7 +395,7 @@ object AmbienceBook {
             // Музыка остаётся (дорогая генерация), но приводится к общей громкости.
             files.filter { it.name.startsWith("m") }.forEach { ClipLevel.ensure(it, ClipLevel.Kind.MUSIC) }
             known.put(MIX_KEY, MIX_VERSION)
-            runCatching { manifest(context, sha).writeText(known.toString()) }
+            runCatching { saveManifest(manifest(context, sha), known) }
             // Фон мест и звуки событий сразу пробуем взять из базы заново — без ожидания «Создать фоновые звуки».
             val again = jobs(context, scenes).count { (it.event || (!it.music && it.id.startsWith("l"))) && adoptFromBank(context, dir, it) }
             Log.i("Ambience", "клипы пересобраны: удалено $old, из базы взято $again")
@@ -396,7 +404,7 @@ object AmbienceBook {
         if (known.optInt(MUSIC_KEY, 1) != MUSIC_VERSION) {
             files.filter { it.name.startsWith("m") }.forEach { it.delete() }
             known.put(MUSIC_KEY, MUSIC_VERSION)
-            runCatching { manifest(context, sha).writeText(known.toString()) }
+            runCatching { saveManifest(manifest(context, sha), known) }
         }
         // Made at another loudness (before −14 LUFS): all of them again.
         if (known.optDouble(LUFS_KEY, -20.0) != Loudness.TARGET_LUFS) { files.forEach { it.delete() }; manifest(context, sha).delete(); return }
@@ -418,39 +426,86 @@ object AmbienceBook {
         val manifest = JSONObject().put(LUFS_KEY, Loudness.TARGET_LUFS).put("bank", SoundBank.version(context)).put(MUSIC_KEY, MUSIC_VERSION).put(MIX_KEY, MIX_VERSION)
         for (job in jobs(context, scenes)) manifest.put(job.id, job.recipe)
         manifest.put(PORTABLE_KEY, portableSignature(scenes))
-        runCatching { manifest(context, sha).writeText(manifest.toString()) }
+        runCatching { saveManifest(manifest(context, sha), manifest) }
     }
 
     /** Clips still to make. */
     fun missing(context: Context, sha: String, scenes: SceneIndex): List<Job> {
         sync(context, sha, scenes)
+        return absent(context, sha, scenes)
+    }
+
+    private fun absent(context: Context, sha: String, scenes: SceneIndex): List<Job> {
         val dir = BookFiles.ambience(context, sha)
         return if (scenes.locations.isEmpty() && scenes.events.events.isEmpty() && scenes.moods.moods.isEmpty()) emptyList()
-            else jobs(context, scenes).filter { !File(dir, it.file).isFile }
+            else unfinished(dir, jobs(context, scenes))
+    }
+
+    internal fun unfinished(dir: File, jobs: List<Job>) = jobs.filter { File(dir, it.file).length() == 0L }
+
+    // Карточка может показывать старую разметку, пока для той же книги готовится новая. Не удаляем файлы из UI.
+    fun countMissing(context: Context, sha: String, scenes: SceneIndex): Int {
+        val known = readManifest(context, sha)
+        if (known.length() == 0 || (known.has(PORTABLE_KEY) && known.optString(PORTABLE_KEY) == portableSignature(scenes)))
+            return absent(context, sha, scenes).size
+        val dir = BookFiles.ambience(context, sha)
+        val oldMix = known.optInt(MIX_KEY, 1) != MIX_VERSION || known.optDouble(LUFS_KEY, -20.0) != Loudness.TARGET_LUFS
+        return jobs(context, scenes).count { job ->
+            oldMix || (job.music && known.optInt(MUSIC_KEY, 1) != MUSIC_VERSION) ||
+                known.optString(job.id) != job.recipe || File(dir, job.file).length() == 0L
+        }
+    }
+
+    fun summary(context: Context, sha: String, scenes: SceneIndex): String {
+        val remaining = countMissing(context, sha, scenes)
+        return buildString {
+            if (remaining == 0) append("Фоновые звуки созданы. ")
+            else {
+                append("Без клипа: $remaining. ")
+                if (!AmbienceModel.ready(context)) append("Генератор фоновых звуков не установлен. ")
+            }
+            FreesoundBank.warning.takeIf { it.isNotBlank() }?.let { append("$it. ") }
+            AmbienceModel.takeLowMemory()?.let { append("$it ") }
+        }
+    }
+
+    // Сначала сохраняем рецепты, затем выкладываем клипы. При прерывании наличие файла,
+    // а не запись в манифесте, отличает готовый клип от незавершённого.
+    internal fun checkpoint(file: File, data: JSONObject, requested: List<Job>) {
+        for (job in requested) {
+            if (data.optString(job.id) != job.recipe) data.remove(MORE_KEY + job.id)
+            data.put(job.id, job.recipe)
+        }
+        saveManifest(file, data)
     }
 
     /** Generates the missing clips (one at a time; the 30 s ones on the NPU when switched on). [progress]: (done, total, place). */
     fun generate(context: Context, sha: String, scenes: SceneIndex, threads: Int = 4,
-                 downloadMusic: Boolean = false, progress: (Int, Int, String) -> Unit = { _, _, _ -> }, cancelled: () -> Boolean = { false }) {
+                 downloadMusic: Boolean = false, topUp: Boolean = false, progress: (Int, Int, String) -> Unit = { _, _, _ -> }, cancelled: () -> Boolean = { false }) {
         if (AmbienceModel.busy) progress(0, 0, "ждёт окончания другой работы генератора")
         // Во время звонка генератор ждёт его конца (проверка на каждом шаге DiT), потом продолжает с того же места.
         val stop: () -> Boolean = { cancelled() || com.brahmadeo.supertonic.tts.service.CallWait.hold(context, "Ambience", cancelled) }
         try { SoundCache.using(context) { AmbienceModel.exclusive {
             AudioCacheStore.consolidate(context)
-            generateLocked(context, sha, scenes, threads, downloadMusic, progress, stop)
+            generateLocked(context, sha, scenes, threads, downloadMusic, topUp, progress, stop)
         } } }
         // Закрывали ради NPU фоновые приложения — сказать какие (список только в RAM, затем очищается).
         finally { com.brahmadeo.supertonic.tts.utils.MemoryRelief.finish(context) }
     }
 
     private fun generateLocked(context: Context, sha: String, scenes: SceneIndex, threads: Int,
-                               downloadMusic: Boolean, progress: (Int, Int, String) -> Unit, cancelled: () -> Boolean) {
+                               downloadMusic: Boolean, topUp: Boolean, progress: (Int, Int, String) -> Unit, cancelled: () -> Boolean) {
         // Music without its model (not downloaded yet) waits for it; the sounds are made now.
         val dir = BookFiles.ambience(context, sha).apply { mkdirs() }
         // «База звуков» first: a clip already made for another book is copied and nothing is generated for it.
         // Версия базы, из которой взяты звуки событий: без неё sync() принял бы их за устаревшие и удалил.
+        FreesoundBank.beginRun()
+        // При возобновлении книги не запрашиваем дополнительные варианты для уже готовых клипов.
+        val requested = missing(context, sha, scenes) + if (topUp) thin(context, sha, scenes) else emptyList()
+        if (requested.isEmpty()) return
         val manifest0 = readManifest(context, sha).put("bank", SoundBank.version(context)).put(MUSIC_KEY, MUSIC_VERSION).put(LUFS_KEY, Loudness.TARGET_LUFS).put(MIX_KEY, MIX_VERSION)
-        val requested = missing(context, sha, scenes) + thin(context, sha, scenes)
+        checkpoint(manifest(context, sha), manifest0, requested)
+        progress(0, requested.size, "Поиск в базах и сети")
         val searches = AmbienceSettings.searchThreads(context.getSharedPreferences("SupertonicPrefs", 0))
         // One lookup for all variants of a place; ready files immediately enter the encoder queue while other
         // places are still being searched/downloaded. No whole-book prefetch barrier and no queued PCM arrays.
@@ -475,11 +530,14 @@ object AmbienceBook {
                     val had = job.id.startsWith("k_") && File(dir, job.file).isFile
                     if (adoptFromBank(context, dir, job, sha.hashCode(), cancelled = cancelled, preparedSources = sources)) {
                         taken.add(job.file)
-                        synchronized(manifest0) { manifest0.put(job.id, job.recipe) }
                     }
                     // Добор вариантов: одна попытка на вид (ничего нового нет — больше не спрашиваем сеть).
-                    if (had) synchronized(manifest0) { manifest0.put(MORE_KEY + job.id, EventVariants.files(File(dir, job.file)).size) }
-                    progress(counter.incrementAndGet(), requested.size, "Готовый звук: ${job.label}")
+                    if (had && !cancelled() && FreesoundBank.warning.isEmpty()) synchronized(manifest0) { manifest0.put(MORE_KEY + job.id, EventVariants.files(File(dir, job.file)).size) }
+                    synchronized(counter) {
+                        val warning = FreesoundBank.warning.let { if (it.isBlank()) "" else "$it · " }
+                        progress(counter.incrementAndGet(), requested.size,
+                            "${warning}Проверено в базах и сети · найдено ${taken.size} · ${job.label}")
+                    }
                 }
             }).run()
         // Голос без настоящей записи не генерируется: старый клип (сгенерированный раньше) убираем — лучше тишина.
@@ -496,7 +554,7 @@ object AmbienceBook {
         val todo = requested.filter { it.file !in taken && !it.human && it !in rare }
         val reused = taken.size
         if (reused > 0 || requested.any { it.human && it.file !in taken }) {
-            manifest(context, sha).writeText(manifest0.toString())
+            saveManifest(manifest(context, sha), manifest0)
             Log.i("Ambience", "$reused sounds taken from the bank, no generation")
         }
         if (todo.isEmpty()) return
@@ -530,7 +588,6 @@ object AmbienceBook {
         var npuFailures = 0
         var npuRetryAt = 0L
         try {
-            val doc = readManifest(context, sha).put("bank", SoundBank.version(context)).put(MUSIC_KEY, MUSIC_VERSION).put(MIX_KEY, MIX_VERSION)
             for (batch in batches(context, ordered)) {
                 if (cancelled()) throw InterruptedException("cancelled")
                 if (mode != batch.gen) {
@@ -568,8 +625,8 @@ object AmbienceBook {
                     val g = generator!!
                     fun produceNpu(job: Job) = job to g.latents(job.prompt, job.seconds, job.seed, Sa3Generator.Track(cancelled))
                     fun save(job: Job, result: Sa3Generator.Result, onNpu: Boolean = true) {
-                        progress(place[job] ?: 0, ordered.size, job.label)
-                        synchronized(doc) { saveClip(context, sha, dir, doc, job, result, npu = onNpu, aliases = aliases, allJobs = available) }
+                        progress(place[job] ?: 0, ordered.size, "Генерация: ${job.label}")
+                        saveClip(context, dir, job, result, npu = onNpu, aliases = aliases)
                     }
                     // Третье звено: громкость + AAC (~1,2 с на клип 30 с) в своём потоке, пока декодер берёт следующий
                     // клип. Раньше декодер ждал сохранения, и клип занимал декод + сохранение (~3 с вместо ~1,8 с).
@@ -650,12 +707,12 @@ object AmbienceBook {
                     for (job in batch.jobs) {
                         if (cancelled()) throw InterruptedException("cancelled")
                         thermalCooldown(context, cancelled)
-                        progress(place[job] ?: 0, ordered.size, job.label)
-                        saveClip(context, sha, dir, doc, job, generator!!.generate(job.prompt, job.seconds, job.seed, cancelled), npu = false, aliases = aliases, allJobs = available)
+                        progress(place[job] ?: 0, ordered.size, "Генерация: ${job.label}")
+                        saveClip(context, dir, job, generator!!.generate(job.prompt, job.seconds, job.seed, cancelled), npu = false, aliases = aliases)
                     }
                 }
             }
-            progress(ordered.size, ordered.size, "")
+            progress(ordered.size, ordered.size, "Генерация завершена")
         } finally {
             runCatching { generator?.npuDecoder?.close() }
             runCatching { generator?.close() }
@@ -697,10 +754,10 @@ object AmbienceBook {
         return out
     }
 
-    /** Всё, что делается с готовым звуком: выравнивание громкости, AAC в папку книги, строка манифеста и копия в
+    /** Всё, что делается с готовым звуком: выравнивание громкости, AAC в папку книги и копия в
      * базу звуков. В конвейере это второй поток, пока первый считает следующий клип. */
-    private fun saveClip(context: Context, sha: String, dir: File, doc: JSONObject, job: Job,
-                         result: Sa3Generator.Result, npu: Boolean, aliases: Map<String, List<String>> = emptyMap(), allJobs: List<Job> = emptyList()) {
+    private fun saveClip(context: Context, dir: File, job: Job,
+                         result: Sa3Generator.Result, npu: Boolean, aliases: Map<String, List<String>> = emptyMap()) {
         val saveStart = SystemClock.elapsedRealtime()
         val pcm = result.pcm
         if (job.music && MusicEnhance.enabled(context)) MusicEnhance.apply(pcm, Sa3Generator.SAMPLE_RATE)
@@ -743,15 +800,11 @@ object AmbienceBook {
             SoundBank.store(context, job.id.removePrefix("k_"), File(dir, job.file),
                 custom = !com.brahmadeo.supertonic.tts.books.EventKinds.known(job.id.removePrefix("k_")), prompt = job.prompt)
         for (name in aliases[job.file].orEmpty()) {
-            val mirror = allJobs.first { it.file == name }
             val temp = File(dir, name + ".part")
             File(dir, job.file).copyTo(temp, overwrite = true)
             check(temp.renameTo(File(dir, name)))
-            doc.put(mirror.id, mirror.recipe)
             Log.i("Ambience", "identical mood request reused ${job.file} -> $name")
         }
-        doc.put(job.id, job.recipe).put(LUFS_KEY, Loudness.TARGET_LUFS)
-        manifest(context, sha).writeText(doc.toString())
         Log.i("Ambience", "Sound ${job.file} ready (gain ${"%.1f".format(gain)} dB, npu=$npu, music=${job.music}, " +
             result.stages.joinToString(" ") { "${it.name}=${it.wallMs}" } + " save=${SystemClock.elapsedRealtime() - saveStart})")
     }

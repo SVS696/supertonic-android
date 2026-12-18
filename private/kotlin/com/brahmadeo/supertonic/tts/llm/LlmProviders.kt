@@ -78,6 +78,10 @@ object LlmProviders {
         fun detach(connection: HttpURLConnection) { connections.remove(connection) }
         fun cancel() { cancelled = true; connections.forEach { runCatching { it.disconnect() } } }
     }
+    @Volatile private var bookTokens = BookTokenUsage()
+    fun resetBookUsage() { bookTokens = BookTokenUsage() }
+    fun bookUsage() = bookTokens.summary()
+
     private fun http(url: String, key: String, body: JSONObject? = null, gemini: Boolean = false, deadlineMs: Long = 12000,
                      cancellation: CloudCancellation? = null, allowHttp: Boolean = false): JSONObject {
         cancellation?.check()
@@ -113,7 +117,9 @@ object LlmProviders {
             val bytes = connection.inputStream.use { it.readNBytesCompat(512 * 1024) }
             cancellation?.check()
             check(!expired.get()) { "LLM превышен лимит запроса" }
-            return JSONObject(String(bytes, Charsets.UTF_8))
+            return JSONObject(String(bytes, Charsets.UTF_8)).also {
+                if (cancellation != null && body != null && !url.endsWith("/api/show")) bookTokens.record(it)
+            }
         } catch (e: java.io.IOException) {
             // Сторож срока рвёт соединение — это «превышен лимит запроса», а не обрыв сети («Socket closed»).
             cancellation?.check()
@@ -281,6 +287,11 @@ object LlmProviders {
             val url = OpenAiCompatApi.url(c.customEndpoint, "/chat/completions")
             fun ask(tokenField: String, sendEffort: Boolean): String {
                 val body = OpenAiCompatApi.request(c.customModel, system, prompt, tokens, temperature, c.customThinking, tokenField, sendEffort)
+                if (c.customModel.startsWith("codex/")) {
+                    body.put("response_format", JSONObject().put("type", "json_schema")
+                        .put("json_schema", JSONObject().put("name", "book").put("schema", responseSchema)))
+                    body.put("skaz_timeout_ms", remaining())
+                }
                 return DeepSeekApi.content(http(url, c.customKey, body, deadlineMs = remaining(), cancellation = cancellation, allowHttp = true))
             }
             // Новые модели OpenAI на max_tokens отвечают 400: повторяем с max_completion_tokens. Сервер, который

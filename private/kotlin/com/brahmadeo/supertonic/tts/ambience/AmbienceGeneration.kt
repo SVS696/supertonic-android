@@ -70,11 +70,38 @@ object AmbienceGeneration {
         ContextCompat.registerReceiver(ctx, receiver, IntentFilter(ACTION_STATE), ContextCompat.RECEIVER_NOT_EXPORTED)
     }
 
+    // Android может убить :soundgen без onDestroy и последнего сообщения. Проверяем
+    // наличие своей службы, а не скорость кодека. Долгую живую задачу не прерываем.
+    private var monitor: Job? = null
+    private fun watchService(ctx: Context) {
+        monitor?.cancel()
+        monitor = CoroutineScope(Dispatchers.IO).launch {
+            val manager = ctx.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+            var missed = 0
+            while (mutable.value.running) {
+                delay(15_000)
+                val current = mutable.value
+                if (!current.running) break
+                @Suppress("DEPRECATION")
+                val alive = runCatching { manager.getRunningServices(Int.MAX_VALUE).any {
+                    it.service.packageName == ctx.packageName &&
+                        it.service.className == AmbienceGenerationService::class.java.name
+                } }.getOrDefault(true)
+                missed = if (alive) 0 else missed + 1
+                if (missed >= 2 && isActive) {
+                    mutable.compareAndSet(current, State(book = current.book,
+                        message = "Служба звуков остановилась. Запустите ещё раз: готовые клипы сохраняются."))
+                }
+            }
+        }
+    }
+
     private fun launch(context: Context, intent: Intent): Boolean {
         val ctx = context.applicationContext
         app = ctx
         return try {
             ContextCompat.startForegroundService(ctx, Intent(ctx, AmbienceGenerationService::class.java).setAction(intent.action).also { it.putExtras(intent) })
+            watchService(ctx)
             true
         } catch (e: Exception) {
             android.util.Log.w("AmbienceGen", "startForegroundService failed: ${e.javaClass.simpleName}: ${e.message}")
@@ -213,10 +240,9 @@ class AmbienceGenerationService : Service() {
         val sha = requireNotNull(BookLibrary.contentSha(this, book)) { "Книга не найдена" }
         val scenes = BookLibrary.scenes(this, book)
         require(scenes.locations.isNotEmpty() || scenes.moods.moods.isNotEmpty()) { "В книге нет локаций: подготовьте её с «Локации и фоновые звуки»" }
-        AmbienceBook.generate(this, sha, scenes, downloadMusic = true, progress = { done, total, place -> report(AmbienceGeneration.State(true, book, done, total, place)) },
+        AmbienceBook.generate(this, sha, scenes, downloadMusic = true, topUp = true, progress = { done, total, place -> report(AmbienceGeneration.State(true, book, done, total, place)) },
             cancelled = { stopped })
-        report(AmbienceGeneration.State(book = book, message = "Фоновые звуки созданы: ${scenes.locations.size} локаций" +
-            (AmbienceModel.takeLowMemory()?.let { ". $it" } ?: "")))
+        report(AmbienceGeneration.State(book = book, message = AmbienceBook.summary(this, sha, scenes)))
         NpuNightJob.schedule(this)
     }
 
@@ -230,11 +256,7 @@ class AmbienceGenerationService : Service() {
                 progress = { done, total, place -> report(AmbienceGeneration.State(true, null, done, total, place)) },
                 cancelled = { stopped })
             NpuNightJob.schedule(this)
-            val remaining = AmbienceBook.missing(this, sha, scenes).size
-            val msg = (if (remaining > 0 && !AmbienceModel.ready(this))
-                "Готовые звуки взяты из баз; для $remaining недостающих скачайте генератор фоновых звуков. "
-            else "Фоновые звуки созданы. ") + (AmbienceModel.takeLowMemory()?.let { "$it " } ?: "")
-            report(AmbienceGeneration.State(message = msg))
+            report(AmbienceGeneration.State(message = AmbienceBook.summary(this, sha, scenes)))
         } finally {
             runCatching { file.delete() }
         }
@@ -274,7 +296,11 @@ class AmbienceGenerationService : Service() {
             .addAction(android.R.drawable.ic_media_pause, "Остановить", stop).build()
     }
 
-    override fun onTimeout(startId: Int, fgsType: Int) { stopped = true; stopSelf() }
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopped = true
+        report(AmbienceGeneration.State(message = "Android ограничил время работы службы звуков. Готовые клипы сохранены."))
+        stopSelf()
+    }
 
     private var keepAlive = false
 

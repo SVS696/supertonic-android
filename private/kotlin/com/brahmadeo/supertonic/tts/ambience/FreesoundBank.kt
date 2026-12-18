@@ -17,7 +17,19 @@ object FreesoundBank {
     private const val DAY = 86_400_000L
     private var lastSearch = 0L
     @Volatile private var blockedUntil = 0L
+    @Volatile var warning = ""
+        private set
     private val lock = Any()
+
+    internal fun beginRun() {
+        if (System.currentTimeMillis() >= blockedUntil) warning = ""
+    }
+
+    internal fun rejection(status: Int, retry: Long): String = when (status) {
+        401, 403 -> "Freesound HTTP $status: проверьте ключ и доступ"
+        429 -> "Freesound HTTP 429: пауза ${(retry + 59) / 60} мин"
+        else -> "Freesound HTTP $status"
+    }
 
     /** Запросы идут в несколько потоков (пользователь проверил: сервис держит до 12 сразу). Темп — не чаще
      * одного старта в 1,1 с, поэтому потоки не зовут API одновременно, но ждут ответа параллельно. */
@@ -47,7 +59,7 @@ object FreesoundBank {
     }
     private fun hash(text: String) = MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString("") { "%02x".format(it) }
     fun remove(context: Context) { synchronized(lock) { root(context).deleteRecursively() } }
-    @Synchronized fun credentialsChanged() { blockedUntil = 0L }
+    @Synchronized fun credentialsChanged() { blockedUntil = 0L; warning = "" }
     fun bytes(context: Context) = root(context).listFiles()?.sumOf { it.length() } ?: 0L
 
     /** [allowNetwork] is true only during book preparation. Cached audio still requires the opt-in switch. */
@@ -77,7 +89,11 @@ object FreesoundBank {
         if (!allowNetwork || System.currentTimeMillis() < blockedUntil) return null
         if (row != null && row.optString("status") == "no_confident_match" &&
             System.currentTimeMillis() - row.optLong("checked") < DAY) return null
-        val apiKey = FreesoundSettings.key(context).takeIf { it.isNotBlank() } ?: return null
+        val apiKey = FreesoundSettings.key(context)
+        if (apiKey.isBlank()) {
+            warning = "Freesound: нет доступного ключа"
+            return null
+        }
         val query = if (music) MusicMatch.query(prompt) ?: return null else if (event) FreesoundMatch.queries(kind, prompt).first() else {
             // Место, а не погода: раньше «wind at the window» давал запрос «wind ambience» и комната не находилась.
             OpenBankMatch.sceneQuery(prompt)
@@ -142,6 +158,7 @@ object FreesoundBank {
             // и каждый раз качалась заново): то же место получает ссылку на готовый файл, без скачивания.
             reuse(context, key, prompt, kind, picks, event, music)?.let { return it }
             val pool = java.util.concurrent.Executors.newFixedThreadPool(picks.size) { r -> Thread(r, "freesound-get").apply { isDaemon = true } }
+            var downloadFailed = false
             val downloads = picks.map { selected -> pool.submit<File> { download(context, selected, cancelled) } }
             try {
             for ((index, selected) in picks.withIndex()) {
@@ -182,7 +199,8 @@ object FreesoundBank {
                     file?.delete(); throw e
                 } catch (e: Exception) {
                     file?.delete()
-                    Log.w("Ambience", "found clip rejected: ${e.javaClass.simpleName}: ${e.message}; next")
+                    downloadFailed = true
+                    Log.w("Ambience", "found clip rejected: ${e.javaClass.simpleName}; next")
                     // Сеть пропала — остальные записи тоже не скачаются: выходим, место сгенерируется.
                     if (e is java.net.UnknownHostException || e is java.net.ConnectException) break
                 }
@@ -193,6 +211,11 @@ object FreesoundBank {
                 Thread { for (d in downloads) runCatching { d.get(90, java.util.concurrent.TimeUnit.SECONDS)?.delete() } }
                     .apply { isDaemon = true; name = "freesound-cleanup" }.start()
             }
+            if (cancelled() || !FreesoundSettings.enabled(context)) return null
+            if (downloadFailed) {
+                if (warning.isEmpty()) warning = "Freesound: не удалось загрузить или обработать запись"
+                return null
+            }
             remember(context, key, JSONObject().put("checked", System.currentTimeMillis())
                 .put("status", "no_confident_match"))
             return null
@@ -201,7 +224,8 @@ object FreesoundBank {
         } catch (e: Exception) {
             // Таймаут не блокирует остальные места: не отвечает одна запись — идём к следующей сразу.
             // Общая пауза остаётся только у настоящего ограничения скорости (429, Retry-After в fetch()).
-            Log.w("Ambience", "Freesound unavailable: ${e.javaClass.simpleName}: ${e.message}; next place")
+            if (warning.isEmpty()) warning = "Freesound: ошибка поиска (${e.javaClass.simpleName})"
+            Log.w("Ambience", "Freesound unavailable: ${e.javaClass.simpleName}; next place")
             return null
         }
     }
@@ -294,9 +318,10 @@ object FreesoundBank {
             connection.setRequestProperty("User-Agent", "Skaz/Freesound")
             apiKey?.let { connection.setRequestProperty("Authorization", "Token $it") }
             val status = connection.responseCode
-            if (status == 429) {
+            if (status != 200 && apiKey != null) {
                 val retry = connection.getHeaderField("Retry-After")?.toLongOrNull()?.coerceIn(60L, 86_400L) ?: 3600L
-                blockedUntil = System.currentTimeMillis() + retry * 1000
+                if (status == 429) blockedUntil = System.currentTimeMillis() + retry * 1000
+                warning = rejection(status, retry)
             }
             check(status == 200) { "HTTP $status" }
             if (connection.contentLengthLong > limit) error("Oversized response")

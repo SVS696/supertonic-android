@@ -101,7 +101,7 @@ class BooksActivity : ComponentActivity() {
                     if (uris.isNotEmpty()) scope.launch {
                         var added = 0; var failed = 0
                         withContext(Dispatchers.IO) { for (u in uris) runCatching {
-                            com.brahmadeo.supertonic.tts.books.prepare.BookQueue.add(this@BooksActivity, u, repliesOn, smartOn, scenesOn, thinking, textOn, designedVoices)
+                            com.brahmadeo.supertonic.tts.books.prepare.BookQueue.add(this@BooksActivity, u, repliesOn, smartOn, scenesOn, thinking, textOn, designedVoices, soundsOn)
                         }.onSuccess { added++ }.onFailure { failed++ } }
                         message = "В очередь добавлено книг: $added" + (if (failed > 0) ", не удалось: $failed" else "") +
                             ". Подготовка — ночью (00:00–06:00), когда телефон заряжается и не используется."
@@ -183,10 +183,13 @@ class BooksActivity : ComponentActivity() {
                         if (pendingSource!!.provider == "library") {
                             Text("Skaz проверит общую базу. Если разметка есть, для этой книги можно воспользоваться ею без ключа LLM.")
                         } else Text("${pendingSource!!.label}\n\nВ облако уйдёт список кандидатов с короткими примерами, а не вся книга. " +
-                        "Режим размышления ${if (pendingSource!!.thinking) "включён" else "выключен"}. " +
+                        pendingSource!!.let { source ->
+                            "Рассуждение для состава: ${source.reasoningFor(source.provider, source.thinking)}. " +
+                                if (repliesOn || scenesOn) "Для сцен и реплик: ${source.reasoningFor(source.provider, false)}. " else ""
+                        } +
                         (if (repliesOn) "Затем реплики будут размечены по голосам (абзацы с речью уходят в облако). " else "") +
                         (if (smartOn) "Умная книга: текст каждого раздела уйдёт в облако для краткого содержания, текст книги сохранится в файле. " else "") +
-                        (if (scenesOn) "Локации: весь текст книги уйдёт в облако по частям, чтобы определить места действия; затем на телефоне будут созданы их звуки. " else "") +
+                        (if (scenesOn) "Локации: весь текст книги уйдёт в облако по частям. Режим «Спектакль» повторно отправляет сцены для поиска и проверки звуков. " else "") +
                         "Подготовка может занять 10–15 минут и продолжится при выключенном экране.")
                         if (scenesOn) MemoryNote(this@BooksActivity)
                     } },
@@ -223,7 +226,7 @@ class BooksActivity : ComponentActivity() {
                                     cloudEnabled = it
                                 }
                                 Text("Включая этот тумблер, вы соглашаетесь участвовать в обмене метаданными с сообществом Skaz. " +
-                                    "Без рабочего ключа платной облачной LLM Skaz скачивает готовую разметку. С рабочим ключом он также " +
+                                    "Без ключа DeepSeek или Ollama Cloud доступна только готовая разметка. Для подготовки через Gemini или свой сервер выключите этот режим. С подтверждённым ключом Skaz также " +
                                     "делится разметкой и проверяет варианты на телефоне. Проверка ключа может расходовать токены. " +
                                     "Исходный текст и аудио в базу не отправляются.",
                                     style = MaterialTheme.typography.bodySmall)
@@ -237,7 +240,7 @@ class BooksActivity : ComponentActivity() {
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                     Column(Modifier.weight(1f).padding(end = 12.dp)) {
                                         Text("Режим размышления")
-                                        Text("Даёт более точный результат, но работает медленнее.", style = MaterialTheme.typography.bodySmall)
+                                        Text("Для состава персонажей. Для сцен и реплик Skaz запрашивает минимум. На своём сервере уровень @effort в имени модели важнее этого переключателя.", style = MaterialTheme.typography.bodySmall)
                                     }
                                     Switch(checked = thinking, enabled = !preparation.running, onCheckedChange = {
                                         thinking = it; prepPrefs.edit().putBoolean("thinking", it).apply()
@@ -351,7 +354,7 @@ class BooksActivity : ComponentActivity() {
                                 }
                                 Text("Кэш подготовки: ${"%.1f".format(prepCacheBytes / 1048576.0)} МБ. Ответы LLM хранятся " +
                                     "${com.brahmadeo.supertonic.tts.books.prepare.BookPreparation.CACHE_DAYS} дней и после удаления книги: " +
-                                    "подготовить её заново можно без LLM, заново делаются только звуки. Очистите кэш, если поменяли промпты.",
+                                    "при смене сервера готовые ответы на те же запросы используются повторно. Чтобы полностью пересчитать разметку, очистите кэш.",
                                     style = MaterialTheme.typography.bodySmall)
                                 if (!preparation.running && prepCacheBytes > 0) OutlinedButton(onClick = { scope.launch {
                                     val ok = withContext(Dispatchers.IO) { com.brahmadeo.supertonic.tts.books.prepare.BookPreparation.clearCache(this@BooksActivity) }
@@ -362,6 +365,10 @@ class BooksActivity : ComponentActivity() {
                                     // Read with elapsedSeconds, so it is recomposed every second.
                                     val waiting = elapsedSeconds.let { ((System.currentTimeMillis() - preparation.stageAt) / 1000).coerceAtLeast(0) }
                                     Text(preparation.stage + if (waiting >= 5) " · ${waiting / 60}:${"%02d".format(waiting % 60)}" else "")
+                                    val requests by BookPreparation.requests.collectAsState()
+                                    if (requests.isNotBlank()) Text(requests, style = MaterialTheme.typography.bodySmall)
+                                    val usage = com.brahmadeo.supertonic.tts.llm.LlmProviders.bookUsage()
+                                    if (usage.isNotBlank()) Text(usage, style = MaterialTheme.typography.bodySmall)
                                     if (preparation.sounds.isNotEmpty()) Text("Параллельно: " + preparation.sounds, style = MaterialTheme.typography.bodySmall)
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
@@ -369,7 +376,7 @@ class BooksActivity : ComponentActivity() {
                                     }
                                     if (preparation.total > 0) {
                                         LinearProgressIndicator(progress = { preparation.done.toFloat() / preparation.total }, modifier = Modifier.fillMaxWidth())
-                                        Text("Готово разделов: ${preparation.done}/${preparation.total}", style = MaterialTheme.typography.bodySmall)
+                                        Text("Готово: ${preparation.done}/${preparation.total}", style = MaterialTheme.typography.bodySmall)
                                     } else LinearProgressIndicator(Modifier.fillMaxWidth())
                                     OutlinedButton(onClick = BookPreparation::stop) { Text("Остановить") }
                                 } else if (nightQueue) Button(enabled = !busy, onClick = { queuePicker.launch(arrayOf("application/epub+zip", "application/x-fictionbook+xml", "application/xml", "text/xml", "application/zip", "*/*")) }) { Text("Добавить книги в очередь") }
@@ -439,11 +446,11 @@ class BooksActivity : ComponentActivity() {
                                         }) { Text("Извлечь файл книги") }
                                         val scenes = remember(book.id, preparation.bookId) { BookLibrary.scenes(this@BooksActivity, book.id) }
                                         if ((scenes.locations.isNotEmpty() || scenes.moods.moods.isNotEmpty()) && sha != null) {
-                                            // Не в отрисовке: missing() синхронизирует звуки книги (файлы, иногда перекладка из базы) —
+                                            // Проверяем файлы без изменения манифеста: другая подготовка может сохранять новую версию;
                                             // в главном потоке это зависание экрана и ANR на книгах со звуками.
-                                            val missing by androidx.compose.runtime.produceState(initialValue = -1, book.id, preparation.bookId, ambience.running) {
+                                            val missing by androidx.compose.runtime.produceState(initialValue = -1, book.id, preparation.bookId, ambience.running, preparation.running) {
                                                 value = withContext(Dispatchers.IO) {
-                                                    runCatching { com.brahmadeo.supertonic.tts.ambience.AmbienceBook.missing(this@BooksActivity, sha, scenes).size }.getOrDefault(0)
+                                                    runCatching { com.brahmadeo.supertonic.tts.ambience.AmbienceBook.countMissing(this@BooksActivity, sha, scenes) }.getOrDefault(0)
                                                 }
                                             }
                                             // Виды событий с одной-двумя записями: их можно добрать из баз и интернета без генератора.

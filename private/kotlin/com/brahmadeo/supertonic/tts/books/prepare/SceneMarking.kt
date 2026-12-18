@@ -416,7 +416,8 @@ internal object SceneMarking {
              /** Подсказка телефона для пачки абзацев (номера абзацев) — места и тип места от GLiNER. */
              hint: ((List<Int>) -> String?)? = null,
              /** Тип места абзаца от GLiNER: (код акустики, уверенность); добирает пропущенную акустику. */
-             localType: ((Int) -> Pair<String, Float>?)? = null): Result {
+             localType: ((Int) -> Pair<String, Float>?)? = null,
+             eventProgress: (String, Int, Int) -> Unit = { _, _, _ -> }): Result {
         val batches = batches(paragraphs, density)
         val placeOf = arrayOfNulls<String>(paragraphs.size)
         val sounds = LinkedHashMap<String, Pair<String, String>>() // key -> (name, sound)
@@ -561,8 +562,10 @@ internal object SceneMarking {
             }
             if (empty.isNotEmpty() && fill != null) {
                 log("Fill pass: ${empty.size} paragraphs without events")
-                for (chunk in fillChunks(empty, paragraphs)) {
+                val chunks = fillChunks(empty, paragraphs)
+                for ((i, chunk) in chunks.withIndex()) {
                     check()
+                    eventProgress("абзацы без событий", i, chunks.size)
                     val numbered = chunk.map { "[${it + 1}] ${paragraphs[it].text}" }
                     val raw = runCatching { fill!!(fillPrompt(numbered, chunk.first() + 1)) }.getOrElse { e ->
                         if (e is java.util.concurrent.CancellationException) throw e
@@ -588,14 +591,14 @@ internal object SceneMarking {
                     }
                 }
             }
-        }
+        }.onFailure { if (it is java.util.concurrent.CancellationException) throw it }
         // «Спектакль»: второй проход по сценам — что ещё слышно в этот момент (сопровождающие звуки действия), затем
         // проверочный запрос оставляет только то, что действительно происходит сейчас и слышно. Замер 14.11: проход
         // предлагает ~10 звуков на 28 абзацев, из них верна треть («посидим» — предложение, «хотела нагнуться» —
         // намерение); проверка оставила ровно верные. Такие звуки играют тише ([EventIndex.Event.soft]).
         if (density >= 4 && drama != null && dramaCheck != null) runCatching {
             var added = 0; var offered = 0
-            for (batch in batches) {
+            for ((i, batch) in batches.withIndex()) {
                 check()
                 // Только сцены с местом действия: описание, обобщение и рассуждение автора «вне сцены» не озвучиваются.
                 // Короткие абзацы диалога тоже: «— Садись, — он подвинул стул.» — как раз там слышно, что делают люди.
@@ -603,6 +606,7 @@ internal object SceneMarking {
                 if (inScene.isEmpty()) continue
                 val numbered = inScene.map { "[${it + 1}] ${paragraphs[it].text}" }
                 val marked = rawEvents.filter { it.at in batch }.joinToString("\n") { "[${it.at + 1}] ${it.kind}: «${it.quote}»" }
+                eventProgress("спектакль", i, batches.size)
                 val raw = runCatching { drama(dramaPrompt(numbered, marked)) }.getOrElse { e ->
                     if (e is java.util.concurrent.CancellationException) throw e; "" }
                 if (raw.isBlank()) continue
@@ -625,6 +629,8 @@ internal object SceneMarking {
                 }
                 if (candidates.isEmpty()) continue
                 offered += candidates.size
+                check()
+                eventProgress("спектакль · проверка", i, batches.size)
                 val answer = runCatching { dramaCheck(dramaCheckPrompt(candidates.map { Triple(paragraphs[it.at].text, it.kind, it.quote) })) }
                     .getOrElse { e -> if (e is java.util.concurrent.CancellationException) throw e; "" }
                 val ok = runCatching { JSONObject(answer.substring(answer.indexOf('{'), answer.lastIndexOf('}') + 1)).optJSONArray("ok") }.getOrNull()
@@ -632,7 +638,7 @@ internal object SceneMarking {
                 candidates.forEachIndexed { i, c -> if (i + 1 in ok) { rawEvents += c; added++ } }
             }
             log("Drama pass: offered $offered, kept $added")
-        }
+        }.onFailure { if (it is java.util.concurrent.CancellationException) throw it }
         // Слышимые голосовые звуки (плач, крик, смех, шёпот, вздох): модель иногда пропускает их, хотя слово названо
         // прямо. Правило местное, без сети: если абзац называет такой звук, а события этого вида в нём ещё нет —
         // событие ставится по глаголу. Отрицание («не заплакал») правило не берёт.
