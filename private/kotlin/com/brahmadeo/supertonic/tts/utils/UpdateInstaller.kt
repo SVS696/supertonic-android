@@ -35,7 +35,8 @@ object UpdateInstaller {
         val address = requireNotNull(update.apkUrl) { "Release has no APK" }
         val expected = requireNotNull(update.apkSha256) { "Release APK has no SHA-256 digest" }
         val parsed = URL(address)
-        require(parsed.protocol == "https" && parsed.host == "github.com") { "Unexpected release host" }
+        require(parsed.protocol == "https" && parsed.host == "github.com" &&
+            parsed.path.startsWith("/${UpdateChecker.REPO}/releases/download/", ignoreCase = true)) { "Unexpected release host" }
         val directory = File(context.cacheDir, "updates").apply { mkdirs() }
         val name = update.tag.replace(Regex("[^A-Za-z0-9._-]"), "_")
         val target = File(directory, "Supertonic-$name.apk")

@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">Skaz</string>
+    <string name="app_name">Skaz SVS</string>
 
     <!-- Main Activity -->
     <string name="default_input_text">Привет, мир. Это Skaz для Android. Выберите голос и скорость ниже.</string>

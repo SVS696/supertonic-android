@@ -9,20 +9,11 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 
-/**
- * Checks the project's GitHub Releases for a newer build and reports back the
- * tag, notes and the right APK URL for the running device's ABI.
- *
- * Uses the public, unauthenticated `releases/latest` endpoint. That endpoint
- * returns the most recent **non-prerelease** release; for a beta channel we
- * fall back to listing releases and taking the newest by published date so
- * pre-releases are still surfaced. Both calls are anonymous (60 req/h/IP),
- * which is plenty for a once-a-day check.
- */
+/** Only published, stable APK releases from this fork; models still come from upstream. */
 object UpdateChecker {
     private const val TAG = "UpdateChecker"
-    private const val RELEASES_API =
-        "https://api.github.com/repos/davnozdu/supertonic-android/releases"
+    internal const val REPO = "SVS696/supertonic-android"
+    private const val RELEASES_API = "https://api.github.com/repos/$REPO/releases"
     private const val PREFS = "SupertonicPrefs"
     private const val KEY_LAST_CHECK = "update_last_check_ms"
     private const val KEY_SKIPPED_TAG = "update_skipped_tag"
@@ -93,7 +84,7 @@ object UpdateChecker {
             var newest: Update? = null
             for (i in 0 until arr.length()) {
                 val rel = arr.getJSONObject(i)
-                if (rel.optBoolean("draft", false)) continue
+                if (rel.optBoolean("draft", false) || rel.optBoolean("prerelease", false)) continue
                 val candidate = rel.toUpdate()
                 if (parse(candidate.tag) == null || candidate.apkUrl == null) continue
                 if (newest == null || isNewer(candidate.tag, newest.tag)) newest = candidate
@@ -112,16 +103,14 @@ object UpdateChecker {
         var apkSha256: String? = null
         if (assets != null) {
             // Prefer the asset whose name contains this device's top ABI;
-            // fall back to the universal APK; finally any .apk at all.
+            // only a universal APK can be used as a fallback.
             var universal: String? = null
-            var anyApk: String? = null
             outer@ for (abi in abis) {
                 for (j in 0 until assets.length()) {
                     val a = assets.getJSONObject(j)
                     val name = a.optString("name")
                     if (!name.endsWith(".apk")) continue
                     val dl = a.optString("browser_download_url")
-                    if (anyApk == null) anyApk = dl
                     if (name.contains("universal")) universal = dl
                     if (name.contains(abi)) {
                         apkUrl = dl
@@ -131,7 +120,7 @@ object UpdateChecker {
                 }
             }
             if (apkUrl == null) {
-                apkUrl = universal ?: anyApk
+                apkUrl = universal
                 for (j in 0 until assets.length()) {
                     val a = assets.getJSONObject(j)
                     if (a.optString("browser_download_url") == apkUrl) {

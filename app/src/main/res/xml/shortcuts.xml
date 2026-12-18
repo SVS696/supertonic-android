@@ -9,7 +9,7 @@
         android:shortcutLongLabel="@string/shortcut_smart_book">
         <intent
             android:action="android.intent.action.VIEW"
-            android:targetPackage="com.davnozdu.supertonic.tts.fork"
+            android:targetPackage="com.svs696.skaz"
             android:targetClass="com.brahmadeo.supertonic.tts.QuickReadActivity" />
     </shortcut>
 </shortcuts>

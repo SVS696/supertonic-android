@@ -121,11 +121,11 @@ android {
         // unchanged so the JNI signatures in rust/src/lib.rs
         // (Java_com_brahmadeo_supertonic_tts_SupertonicTTS_*) continue to
         // resolve — applicationId and namespace are independent in modern AGP.
-        applicationId "com.davnozdu.supertonic.tts.fork"
+        applicationId "com.svs696.skaz"
         minSdk 24
         targetSdk 36
-        versionCode 660
-        versionName "5.0.9"
+        versionCode 661
+        versionName "5.0.10"
         // The app is Russian whatever the system language: the default strings are Russian and the
         // older partial es/fr/ko/pt translations stay out of the APK (they mixed with Russian text).
         resourceConfigurations += ["ru"]

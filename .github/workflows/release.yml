@@ -1,55 +1,17 @@
-name: Android Release
+name: Skaz SVS arm64
+on: workflow_dispatch
 
-on:
-  push:
-    tags:
-      - 'v*'
-      - '!v*-beta*'
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Tag name for the release (e.g. v3.0.1)'
-        required: true
-      target:
-        description: 'Branch or commit for a tag that does not exist yet (created when the release is published)'
-        required: false
-
-concurrency:
-  group: release-${{ github.event.inputs.tag || github.ref_name }}
-  cancel-in-progress: false
+permissions:
+  contents: read
 
 jobs:
   build:
-    name: Build & Sign Release APK
     runs-on: ubuntu-latest
     timeout-minutes: 75
-    env:
-      RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
-
-    permissions:
-      contents: write
-
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
         with:
-          ref: ${{ github.event.inputs.target || env.RELEASE_TAG }}
-
-      - name: Remember the release commit
-        run: echo "RELEASE_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-
-      - name: Validate release tag
-        run: |
-          [[ "$RELEASE_TAG" =~ ^v[0-9][A-Za-z0-9._-]*$ ]] || exit 1
-          if [[ "$RELEASE_TAG" == *-beta* ]]; then
-            echo "Beta releases must not be published publicly (use beta-build.yml)" >&2
-            exit 1
-          fi
-          VER=$(grep -oP 'versionName "\K[^"]+' app/build.gradle | head -1)
-          if [ "v$VER" != "$RELEASE_TAG" ]; then
-            echo "Tag $RELEASE_TAG does not match versionName v$VER" >&2
-            exit 1
-          fi
+          persist-credentials: false
 
       - name: Set up JDK 17
         uses: actions/setup-java@v5
@@ -75,7 +37,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android, armv7-linux-androideabi, i686-linux-android, x86_64-linux-android
+          targets: aarch64-linux-android
 
       - name: Configure cargo linkers for Android targets
         run: |
@@ -83,12 +45,6 @@ jobs:
           cat <<'EOF' > rust/.cargo/config.toml
           [target.aarch64-linux-android]
           linker = "aarch64-linux-android34-clang"
-          [target.armv7-linux-androideabi]
-          linker = "armv7a-linux-androideabi34-clang"
-          [target.i686-linux-android]
-          linker = "i686-linux-android34-clang"
-          [target.x86_64-linux-android]
-          linker = "x86_64-linux-android34-clang"
           EOF
 
       - name: Verify all bundled Tera voice styles
@@ -114,101 +70,24 @@ jobs:
 
 
       - name: Verify and build release APK
-        run: ./gradlew testReleaseUnitTest assembleRelease --parallel --max-workers=4 --stacktrace
+        run: ./gradlew -PskazTestArm64=true testReleaseUnitTest assembleRelease --parallel --max-workers=4 --stacktrace
 
       - name: Verify JNI names and native APK declarations after R8
         run: python3 tools/verify_jni_mapping.py app/build/outputs/mapping/release/mapping.txt app/build/outputs/apk/release
 
-      - name: Prepare signing keystore
-        id: keystore
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-        run: |
-          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
-            echo "Stable signing secrets are required for release builds" >&2
-            exit 1
-          fi
-          # Stable PKCS12 keystore from repository secrets — every release
-          # carries the same signature, so users update in place.
-          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.p12"
-          echo "path=$RUNNER_TEMP/release.p12" >> "$GITHUB_OUTPUT"
-          echo "type=PKCS12" >> "$GITHUB_OUTPUT"
-          echo "alias=${KEY_ALIAS:-supertonic}" >> "$GITHUB_OUTPUT"
-
-      - name: Locate Android build-tools
-        id: buildtools
-        run: |
-          BT_DIR=$(ls -d "$ANDROID_SDK_ROOT"/build-tools/* | sort -V | tail -n1)
-          echo "Using build-tools: $BT_DIR"
-          echo "path=$BT_DIR" >> "$GITHUB_OUTPUT"
-
-      - name: Sign all release APKs
-        # AGP emits one APK per ABI plus a universal fallback. We sign each
-        # one independently and rename it `Skaz-<tag>-<abi>.apk` so
-        # users can pick their architecture from the GitHub Releases page.
-        env:
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          TAG="$RELEASE_TAG"
-          KP=KEY_PASSWORD; [ -n "${KEY_PASSWORD:-}" ] || KP=KEYSTORE_PASSWORD
-          RELEASE_DIR="app/build/outputs/apk/release"
-          OUT_DIR="$RELEASE_DIR/signed"
-          mkdir -p "$OUT_DIR"
-          for UNSIGNED in "$RELEASE_DIR"/*-unsigned.apk; do
-            BASENAME=$(basename "$UNSIGNED")
-            # Strip "app-" prefix and "-release-unsigned.apk" suffix → ABI label.
-            ABI="${BASENAME#app-}"
-            ABI="${ABI%-release-unsigned.apk}"
-            ALIGNED="$RELEASE_DIR/${BASENAME%.apk}-aligned.apk"
-            SIGNED="$OUT_DIR/Skaz-${TAG}-${ABI}.apk"
-            "${{ steps.buildtools.outputs.path }}/zipalign" -v -p 4 "$UNSIGNED" "$ALIGNED"
-            "${{ steps.buildtools.outputs.path }}/apksigner" sign \
-              --ks "${{ steps.keystore.outputs.path }}" \
-              --ks-type "${{ steps.keystore.outputs.type }}" \
-              --ks-key-alias "${{ steps.keystore.outputs.alias }}" \
-              --ks-pass env:KEYSTORE_PASSWORD \
-              --key-pass "env:$KP" \
-              --out "$SIGNED" \
-              "$ALIGNED"
-            "${{ steps.buildtools.outputs.path }}/apksigner" verify --verbose "$SIGNED"
-          done
-          ls -la "$OUT_DIR"
-          echo "SIGNED_DIR=$OUT_DIR" >> "$GITHUB_ENV"
-
-      # GPL-3 §6: кто получает APK, тот вправе получить исходники этой версии.
-      # Публичный репозиторий получает полный снимок исходников релиза (вместе с
-      # private/kotlin) из приватного репозитория разработки, поэтому архив — это
-      # просто дерево тега, из которого собран APK.
-      - name: Corresponding source archive
-        run: |
-          [ "$(git ls-files 'private/kotlin/*.kt' | wc -l)" -gt 0 ] || { echo "snapshot has no private/kotlin" >&2; exit 1; }
-          git archive --format=tar.gz --prefix="Skaz-${RELEASE_TAG}/" \
-            -o "$RUNNER_TEMP/SOURCES-${RELEASE_TAG}.tar.gz" HEAD
-          echo "kt files in private/kotlin: $(git ls-files 'private/kotlin/*.kt' | wc -l)"
-          ls -la "$RUNNER_TEMP/SOURCES-${RELEASE_TAG}.tar.gz"
-
-      - name: Upload signed APKs as artifact
+      - name: Upload unsigned ARM64 APK for local signing
         uses: actions/upload-artifact@v5
         with:
-          name: Skaz-${{ env.RELEASE_TAG }}
-          path: ${{ env.SIGNED_DIR }}/*.apk
+          name: Skaz-SVS-arm64
+          path: app/build/outputs/apk/release/*-arm64-v8a-release-unsigned.apk
           if-no-files-found: error
-          retention-days: 90
+          retention-days: 7
 
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
-        uses: softprops/action-gh-release@v2
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v5
         with:
-          tag_name: ${{ env.RELEASE_TAG }}
-          target_commitish: ${{ env.RELEASE_SHA }}
-          files: |
-            ${{ env.SIGNED_DIR }}/*.apk
-            ${{ runner.temp }}/SOURCES-${{ env.RELEASE_TAG }}.tar.gz
-          draft: true
-          generate_release_notes: false
-          prerelease: false
-          body_path: .github/release-notes.md
+          name: unit-tests
+          path: app/build/test-results/testReleaseUnitTest/*.xml
+          if-no-files-found: ignore
+          retention-days: 7
