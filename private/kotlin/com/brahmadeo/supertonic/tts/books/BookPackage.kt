@@ -74,8 +74,9 @@ data class BookPackage(
         private val ID = Regex("[a-z0-9_.]{1,80}")
 
         /** Strict: anything malformed is rejected as a whole, nothing partial reaches reading. */
-        fun parse(json: String): BookPackage {
-            val o = JSONObject(json)
+        fun parse(json: String): BookPackage = parse(JSONObject(json))
+
+        internal fun parse(o: JSONObject): BookPackage {
             require(o.optString("format") == "mytts-book") { "Это не файл подготовленной книги Skaz" }
             // v2 добавила «prepared» — готовый текст книги; файлы v1 читаются как раньше, только без него.
             require(o.optInt("version") in 1..2) { "Неподдерживаемая версия файла: ${o.opt("version")}" }
@@ -108,10 +109,7 @@ data class BookPackage(
                 prints.getJSONArray(sid).strings().map(BookFingerprint::parse)
             }
             require(fingerprints.values.sumOf { it.size } in 1..MAX_FINGERPRINTS) { "В файле нет отпечатков текста" }
-            val replies = o.optJSONObject("replies")?.let { r ->
-                require(r.getString("algorithm") == ReplyIndex.ALGORITHM) { "Неизвестный способ разметки реплик: ${r.optString("algorithm")}" }
-                ReplyIndex.parse(r.getJSONArray("codes").strings(), r.getString("index"))
-            } ?: ReplyIndex.EMPTY
+            val replies = o.optJSONObject("replies")?.let(::parseReplies) ?: ReplyIndex.EMPTY
             val scenes = o.optJSONObject("ambience")?.let { SceneIndex.parse(it) } ?: SceneIndex.EMPTY
             val prepared = PreparedText.parse(o.optJSONObject("prepared"))
             val entities = o.optJSONObject("entities")?.optJSONArray("persons")?.let { people ->
@@ -125,6 +123,11 @@ data class BookPackage(
             return BookPackage(book.getString("title"), book.optString("author"), book.optString("file_sha256"),
                 book.getString("content_sha256"), o.optString("scope", "book"), sections, casts, fingerprints, replies, scenes,
                 prepared, entities, o.optString("voice_pack").ifBlank { null })
+        }
+
+        internal fun parseReplies(r: JSONObject): ReplyIndex {
+            require(r.getString("algorithm") == ReplyIndex.ALGORITHM) { "Неизвестный способ разметки реплик: ${r.optString("algorithm")}" }
+            return ReplyIndex.parse(r.getJSONArray("codes").strings(), r.getString("index"))
         }
 
         private fun JSONArray.objects() = (0 until length()).map { getJSONObject(it) }

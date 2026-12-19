@@ -65,7 +65,7 @@ object BookFiles {
 
     const val MAX_SOUND_BYTES = 4L * 1024 * 1024
 
-    private fun copyLimited(input: InputStream, out: java.io.OutputStream, max: Long) {
+    internal fun copyLimited(input: InputStream, out: java.io.OutputStream, max: Long) {
         val buf = ByteArray(65536); var total = 0L
         while (true) {
             val n = input.read(buf); if (n < 0) break

@@ -58,9 +58,45 @@ object BookLibrary {
         } else null
         val pkg = BookPackage.parse(json)
         val smartText = smart?.let { runCatching { com.brahmadeo.supertonic.tts.books.smart.SmartText.parse(it) }.getOrNull() }
-        val db = db(context)
-        db.beginTransaction()
+        return store(context, json, pkg, smartText)
+    }
+
+    // Large books are stored in an immutable file. The SQLite transaction commits a reference
+    // and its fingerprint index together. The filename is local, never supplied by the archive.
+    private const val PREFIX = "@large:"
+    private fun largeDir(context: Context) = File(context.noBackupFilesDir, "book-layers")
+    private fun layerFile(context: Context, marker: String): File? {
+        if (!marker.startsWith(PREFIX)) return null
+        val name = marker.removePrefix(PREFIX)
+        require(Regex("book-[a-zA-Z0-9_-]+[.]json").matches(name))
+        return File(largeDir(context), name)
+    }
+
+    internal fun largeFile(context: Context, id: Long): File? =
+        db(context).rawQuery("SELECT substr(json,1,100) FROM books WHERE id=?", arrayOf(id.toString())).use {
+            if (it.moveToFirst()) layerFile(context, it.getString(0)) else null
+        }
+
+    @Synchronized internal fun importStream(context: Context, input: java.io.InputStream,
+                                           before: (LargeBookJson.Parsed) -> Unit): Long {
+        val target = File.createTempFile("book-", ".json", largeDir(context).apply { mkdirs() })
         try {
+            target.outputStream().use { out -> BookFiles.copyLimited(input, out, LargeBookJson.LIMIT) }
+            val parsed = target.inputStream().use { LargeBookJson.read(it) }
+            before(parsed)
+            return store(context, PREFIX + target.name, parsed.book, parsed.smart)
+        } catch (e: Throwable) {
+            target.delete()
+            throw e
+        }
+    }
+
+    private fun store(context: Context, json: String, pkg: BookPackage,
+                      smartText: com.brahmadeo.supertonic.tts.books.smart.SmartText?): Long {
+        val db = db(context)
+        var oldFile: File? = null
+        db.beginTransaction()
+        val id = try {
             // The same text again (a newer preparation, «Разметка реплик» added): updated in place, so the book keeps its
             // id and with it the models and voices chosen for it.
             val existing = db.rawQuery("SELECT id FROM books WHERE content_sha=?", arrayOf(pkg.contentSha256)).use { if (it.moveToFirst()) it.getLong(0) else null }
@@ -69,22 +105,24 @@ object BookLibrary {
                 put("author", pkg.author); put("characters", pkg.groups.indices.sumOf { pkg.groupCast(it).characters.size })
                 put("sections", pkg.sections.size); put("json", json)
             }
-            val id = if (existing != null) {
+            val current = if (existing != null) {
+                oldFile = largeFile(context, existing)
                 db.delete("fingerprints", "book=?", arrayOf(existing.toString()))
                 db.update("books", values, "id=?", arrayOf(existing.toString()))
                 packages.remove(existing)
                 existing
             } else db.insertOrThrow("books", null, values.apply { put("added", System.currentTimeMillis()) })
-            addPrints(db, id, pkg)
+            addPrints(db, current, pkg)
             db.setTransactionSuccessful()
-            packages[id] = pkg
-            // A text that cannot be saved does not undo the voices: the book is simply not «умная».
-            smartText?.let { runCatching { com.brahmadeo.supertonic.tts.books.smart.SmartLibrary.add(context, pkg.contentSha256, it,
-                com.brahmadeo.supertonic.tts.books.smart.SmartLibrary.PREPARED) } }
-            // Голоса Shtorm книги — заранее, иначе первая реплика каждого персонажа ждёт подготовку его голоса.
-            com.brahmadeo.supertonic.tts.pocket.PocketVoiceWarmup.later(context, id)
-            return id
+            current
         } finally { db.endTransaction() }
+        // Never expose or warm a package whose transaction rolled back.
+        packages[id] = pkg
+        runCatching { oldFile?.delete() }
+        smartText?.let { runCatching { com.brahmadeo.supertonic.tts.books.smart.SmartLibrary.add(context, pkg.contentSha256, it,
+            com.brahmadeo.supertonic.tts.books.smart.SmartLibrary.PREPARED) } }
+        runCatching { com.brahmadeo.supertonic.tts.pocket.PocketVoiceWarmup.later(context, id) }
+        return id
     }
 
     @Synchronized fun remove(context: Context, id: Long) {
@@ -96,8 +134,10 @@ object BookLibrary {
             val smart = com.brahmadeo.supertonic.tts.books.smart.SmartLibrary
             if (smart.book(context, sha)?.source == smart.PREPARED) { smart.remove(context, sha); com.brahmadeo.supertonic.tts.books.smart.SmartMatcher.forget(context, sha) }
         }
+        val oldFile = largeFile(context, id)
         db.beginTransaction()
         try { removeLocked(db, id); db.setTransactionSuccessful() } finally { db.endTransaction() }
+        oldFile?.delete()
         com.brahmadeo.supertonic.tts.books.cloud.CloudLibrarySettings.forgetBook(context, id)
     }
 
@@ -131,7 +171,7 @@ object BookLibrary {
     private const val CHUNK = 200_000
 
     /** The file as imported, for «Поделиться». Read in pieces (see [CHUNK]). */
-    fun json(context: Context, id: Long): String? = readJson(db(context), id)
+    fun json(context: Context, id: Long): String? = readJson(db(context), id)?.takeUnless { it.startsWith(PREFIX) }
 
     private fun readJson(db: SQLiteDatabase, id: Long): String? {
         val key = id.toString()
@@ -158,7 +198,15 @@ object BookLibrary {
         return org.json.JSONObject(json).put("smart", text.toJson()).toString()
     }
 
-    fun get(context: Context, id: Long): BookPackage? = packages[id] ?: json(context, id)?.let { BookPackage.parse(it) }?.also { packages[id] = it }
+    fun get(context: Context, id: Long): BookPackage? = packages[id] ?: load(context, id)
+
+    @Synchronized private fun load(context: Context, id: Long): BookPackage? {
+        packages[id]?.let { return it }
+        val file = largeFile(context, id)
+        val pkg = if (file != null) file.inputStream().use { LargeBookJson.read(it, extras = false).book }
+            else json(context, id)?.let { BookPackage.parse(it) }
+        return pkg?.also { packages[id] = it }
+    }
 
     /** «Разметка реплик» of a book (empty when it has none). */
     fun replies(context: Context, id: Long): ReplyIndex = runCatching { get(context, id)?.replies }.getOrNull() ?: ReplyIndex.EMPTY

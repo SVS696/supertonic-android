@@ -56,7 +56,7 @@ object SmartLibrary {
         val target = file(context, key)
         val tmp = File(target.path + ".tmp")
         try {
-            GZIPOutputStream(tmp.outputStream().buffered()).bufferedWriter(Charsets.UTF_8).use { it.write(text.toJson().toString()) }
+            GZIPOutputStream(tmp.outputStream().buffered()).bufferedWriter(Charsets.UTF_8).use { com.brahmadeo.supertonic.tts.books.LargeBookJson.writeSmart(it, text) }
             check(tmp.renameTo(target)) { "Не удалось сохранить текст книги" }
         } finally { tmp.delete() }
         db.beginTransaction()

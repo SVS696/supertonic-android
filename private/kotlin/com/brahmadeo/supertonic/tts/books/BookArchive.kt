@@ -26,16 +26,27 @@ object BookArchive {
     fun import(context: Context, file: File): Long {
         require(file.length() in 1..MAX_BYTES) { "Файл книги больше ${MAX_BYTES / 1024 / 1024} МБ" }
         if (!isZip(file)) {
-            require(file.length() <= BookPackage.MAX_BYTES) { "Файл подготовленной книги слишком велик" }
+            if (file.length() > BookPackage.MAX_BYTES)
+                return file.inputStream().use { BookLibrary.importStream(context, it) {} }
             return BookLibrary.import(context, file.readText())
         }
         ZipFile(file).use { zip ->
             val entry = requireNotNull(zip.getEntry("book.json")) { "Это не файл подготовленной книги Skaz" }
-            require(entry.size == -1L || entry.size in 1..BookPackage.MAX_BYTES) { "Файл подготовленной книги слишком велик" }
-            val json = zip.getInputStream(entry).use { readLimitedBytes(it, BookPackage.MAX_BYTES.toLong()) }.toString(Charsets.UTF_8)
-            val voiceBundle = org.json.JSONObject(json).optJSONObject("voice_bundle")
-            voiceBundle?.let { BookVoiceBundle.install(context, BookPackage.parse(json).contentSha256, it, zip) }
-            val id = BookLibrary.import(context, json)
+            require(entry.size == -1L || entry.size in 1..LargeBookJson.LIMIT) { "Файл подготовленной книги слишком велик" }
+            var voiceBundle: org.json.JSONObject? = null
+            val id = zip.getInputStream(entry).use { input ->
+                if (entry.size == -1L || entry.size > BookPackage.MAX_BYTES) {
+                    BookLibrary.importStream(context, input) { parsed ->
+                        voiceBundle = parsed.voices
+                        parsed.voices?.let { BookVoiceBundle.install(context, parsed.book.contentSha256, it, zip) }
+                    }
+                } else {
+                    val json = readLimitedBytes(input, BookPackage.MAX_BYTES).toString(Charsets.UTF_8)
+                    voiceBundle = org.json.JSONObject(json).optJSONObject("voice_bundle")
+                    voiceBundle?.let { BookVoiceBundle.install(context, BookPackage.parse(json).contentSha256, it, zip) }
+                    BookLibrary.import(context, json)
+                }
+            }
             voiceBundle?.let { BookVoiceBundle.restore(context, id, it) }
             val sha = requireNotNull(BookLibrary.contentSha(context, id))
             val entries = zip.entries().toList().filter { !it.isDirectory }
@@ -79,21 +90,28 @@ object BookArchive {
 
     /** The container of book [id] for «Поделиться», written to [target]. */
     fun export(context: Context, id: Long, target: File): Boolean {
-        val json = BookLibrary.export(context, id) ?: return false
+        val large = BookLibrary.largeFile(context, id)
+        val json = if (large == null) BookLibrary.export(context, id) ?: return false else null
         val sha = BookLibrary.contentSha(context, id) ?: return false
         val voices = BookVoiceBundle.snapshot(context, id)
-        val portableJson = org.json.JSONObject(json).put("voice_bundle", voices.json).toString()
+        val portableJson = json?.let { org.json.JSONObject(it).put("voice_bundle", voices.json).toString() }
         // The receiver accepts at most [MAX_BYTES] and [MAX_SOUNDS]: a bigger file would arrive incomplete. Say it now.
         val sounds = BookFiles.sounds(context, sha)
         require(sounds.size <= MAX_SOUNDS) { "В книге ${sounds.size} звуков — больше, чем принимает файл книги ($MAX_SOUNDS)" }
-        val estimate = json.length + voices.files.values.sumOf { it.length() } + sounds.sumOf { it.length() } +
+        val estimate = (large?.length() ?: requireNotNull(json).length.toLong()) + voices.files.values.sumOf { it.length() } + sounds.sumOf { it.length() } +
             (BookFiles.source(context, sha)?.length() ?: 0L)
         require(estimate <= MAX_BYTES) { "Файл книги вышел бы больше ${MAX_BYTES / 1024 / 1024} МБ" }
         val tmp = File(target.path + ".tmp")
         try {
             ZipOutputStream(tmp.outputStream().buffered()).use { zip ->
                 zip.setLevel(Deflater.BEST_SPEED)
-                zip.putNextEntry(ZipEntry("book.json")); zip.write(portableJson.toByteArray()); zip.closeEntry()
+                zip.putNextEntry(ZipEntry("book.json"))
+                if (large == null) zip.write(requireNotNull(portableJson).toByteArray()) else {
+                    val smart = com.brahmadeo.supertonic.tts.books.smart.SmartLibrary
+                    val text = if (smart.book(context, sha)?.source == smart.PREPARED) smart.text(context, sha) else null
+                    large.inputStream().use { LargeBookJson.export(it, zip, voices.json, text) }
+                }
+                zip.closeEntry()
                 for ((path, file) in voices.files) {
                     zip.putNextEntry(ZipEntry(path)); file.inputStream().use { it.copyTo(zip) }; zip.closeEntry()
                 }
