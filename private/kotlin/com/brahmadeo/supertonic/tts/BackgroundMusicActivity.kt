@@ -1,6 +1,8 @@
 package com.brahmadeo.supertonic.tts
 
+import android.content.SharedPreferences
 import android.os.Bundle
+import com.brahmadeo.supertonic.tts.books.prepare.SceneMarking
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.lifecycle.repeatOnLifecycle
@@ -75,8 +77,8 @@ class BackgroundMusicActivity : ComponentActivity() {
                 var reliefWay by remember { mutableStateOf(com.brahmadeo.supertonic.tts.utils.MemoryRelief.way()) }
                 var shizukuAsk by remember { mutableStateOf(com.brahmadeo.supertonic.tts.utils.MemoryRelief.shizukuNeedsPermission()) }
                 var eventLead by remember { mutableIntStateOf(AmbienceSettings.eventLead(prefs)) }
-                var eventsDensity by remember { mutableIntStateOf(prefs.getInt(com.brahmadeo.supertonic.tts.books.prepare.SceneMarking.EVENTS_DENSITY,
-                    com.brahmadeo.supertonic.tts.books.prepare.SceneMarking.DEFAULT_DENSITY)) }
+                var eventsDensity by remember { mutableIntStateOf(prefs.getInt(SceneMarking.EVENTS_DENSITY,
+                    SceneMarking.DEFAULT_DENSITY)) }
                 var moodMusic by remember { mutableStateOf(AmbienceSettings.moodMusic(prefs)) }
                 var tension by remember { mutableStateOf(AmbienceSettings.tension(prefs)) }
                 var moodByChapter by remember { mutableStateOf(AmbienceSettings.moodByChapter(prefs)) }
@@ -421,7 +423,7 @@ class BackgroundMusicActivity : ComponentActivity() {
                                     4 to "Спектакль: всё, что слышно в сцене, и звуки, сопровождающие действие (сел — скрип, вошёл — шаги). Звуков больше всего")) {
                                 Row(Modifier.fillMaxWidth(),verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
                                     RadioButton(selected=eventsDensity==d,enabled=!busy,onClick={ eventsDensity=d
-                                        prefs.edit().putInt(com.brahmadeo.supertonic.tts.books.prepare.SceneMarking.EVENTS_DENSITY,d).apply() })
+                                        prefs.edit().putInt(SceneMarking.EVENTS_DENSITY,d).apply() })
                                     Text(label,Modifier.weight(1f))
                                 }
                             }
@@ -429,6 +431,7 @@ class BackgroundMusicActivity : ComponentActivity() {
                                 "из текста; повтор одного и того же действия новых звуков не требует — клип делается один раз на вид " +
                                 "действия.", style=MaterialTheme.typography.bodySmall)
                         }
+                        SoundPassControls(prefs, eventsDensity, busy)
                         RealBankControls("events", "Новая база: реальные звуки событий",
                             "Основная база. Короткие реальные записи; если подходящей нет — старая база, когда она включена, затем генератор.", busy)
                         RealBankControls("scenes", "Фон локаций: реальные записи",
@@ -789,6 +792,47 @@ private fun compositions(n: Int) = when {
     n % 10 == 1 -> "композиция"
     n % 10 in 2..4 -> "композиции"
     else -> "композиций"
+}
+
+@Composable
+private fun SoundPassControls(prefs: SharedPreferences, density: Int, busy: Boolean) {
+    var fill by remember { mutableStateOf(prefs.getBoolean(SceneMarking.FILL_ENABLED, true)) }
+    var scale by remember { mutableIntStateOf(prefs.getInt(SceneMarking.FILL_SCALE, 3).coerceIn(1, 4)) }
+    var drama by remember { mutableStateOf(prefs.getBoolean(SceneMarking.DRAMA_ENABLED, true)) }
+    Text("Дополнительные запросы к LLM", style = MaterialTheme.typography.titleMedium)
+    Text("Оба этапа расходуют токены. Их можно отключить независимо друг от друга. Основная разметка останется.",
+        style = MaterialTheme.typography.bodySmall)
+    Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+        Text("Искать звуки в абзацах без событий", Modifier.weight(1f))
+        Switch(checked = fill, enabled = !busy, onCheckedChange = {
+            fill = it
+            prefs.edit().putBoolean(SceneMarking.FILL_ENABLED, it).apply()
+        })
+    }
+    if (fill) {
+        Text("Размер пакета для поиска: ×$scale")
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+            for (n in 1..4) {
+                FilterChip(selected = scale == n, enabled = !busy, onClick = {
+                    scale = n
+                    prefs.edit().putInt(SceneMarking.FILL_SCALE, n).apply()
+                }, label = { Text("×$n") })
+            }
+        }
+        Text("За запрос — до ${SceneMarking.FILL_ITEMS * scale} абзацев, ориентир — ${SceneMarking.FILL_CHARS * scale} знаков. " +
+            "По умолчанию ×3. При смене размера Skaz использует готовые пакеты из кэша.",
+            style = MaterialTheme.typography.bodySmall)
+    }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+        Text("Повторно проверить сцены в «Спектакле»", Modifier.weight(1f))
+        Switch(checked = density == 4 && drama, enabled = !busy && density == 4, onCheckedChange = {
+            drama = it
+            prefs.edit().putBoolean(SceneMarking.DRAMA_ENABLED, it).apply()
+        })
+    }
+    Text(if (density == 4) "Модель ищет сопутствующие звуки действий и отдельно проверяет находки."
+        else "Чтобы включить проверку сцен, выберите «Спектакль» в разделе «Сколько событий отмечать».",
+        style = MaterialTheme.typography.bodySmall)
 }
 
 @Composable

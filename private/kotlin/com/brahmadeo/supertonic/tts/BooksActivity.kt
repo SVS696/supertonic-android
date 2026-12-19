@@ -266,7 +266,7 @@ class BooksActivity : ComponentActivity() {
                                 Text(selected.label, style = MaterialTheme.typography.titleSmall)
                                 Text("Модель получит список имён и примеры из книги. " +
                                     (if (entry?.replies ?: repliesOn) "Для реплик — абзацы с диалогами. " else "") +
-                                    (if (entry?.scenes ?: scenesOn) "Для сцен — весь текст по частям. «Спектакль» повторно проверяет сцены. " else "") +
+                                    (if (entry?.scenes ?: scenesOn) "Для сцен — весь текст по частям. Дополнительные проходы — по настройкам фоновой музыки. " else "") +
                                     (if (entry?.smart ?: smartOn) "Для кратких содержаний — текст каждого раздела. " else "") +
                                     (if (entry?.text ?: textOn) "Для подготовки текста — до всей книги по частям. " else "") +
                                     "Рассуждение для состава: ${selected.reasoningFor(selected.provider, selected.thinking)}.")
@@ -839,7 +839,15 @@ class BooksActivity : ComponentActivity() {
                     val caption = if (state.stage.startsWith("Проверка обращений ")) "Готово пакетов обращения" else "Готово на этапе"
                     Text("$caption: ${state.done}/${state.total}", style = MaterialTheme.typography.bodySmall)
                 }
-                if (requests.isNotBlank()) Text(requests, style = MaterialTheme.typography.bodySmall)
+                if (requests.isNotBlank()) {
+                    val corrected = requests.substringAfter("\nИсправлено повторной попыткой:", "")
+                    Text(requests.substringBefore("\nИсправлено повторной попыткой:"), style = MaterialTheme.typography.bodySmall)
+                    if (corrected.isNotEmpty()) Text("Исправлено повторной попыткой:$corrected",
+                        color = if (androidx.compose.foundation.isSystemInDarkTheme()) androidx.compose.ui.graphics.Color(0xFF81C995)
+                            else androidx.compose.ui.graphics.Color(0xFF137333), style = MaterialTheme.typography.bodySmall)
+                }
+                val results by BookPreparation.soundResults.collectAsState()
+                if (results.isNotBlank()) Text("С учётом кэша\n$results", style = MaterialTheme.typography.bodySmall)
                 cache?.let { Text(it.label, style = MaterialTheme.typography.bodySmall) }
                 val usage = com.brahmadeo.supertonic.tts.llm.LlmProviders.bookUsage()
                 if (usage.isNotBlank()) Text(usage, style = MaterialTheme.typography.bodySmall)

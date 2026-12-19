@@ -258,6 +258,9 @@ internal object SceneMarking {
     fun fillSchema() = JSONObject("""{"type":"object","properties":{"events":{"type":"array","items":{"type":"object","properties":{"at":{"type":"integer"},"quote":{"type":"string"},"kind":{"type":"string"},"sound":{"type":"string"},"distance":{"type":"string","enum":["near","far","behind"]}},"required":["at","quote","kind","sound"],"additionalProperties":false}}},"required":["events"],"additionalProperties":false}""")
 
     /** Абзацы без событий идут пачками: не длиннее [FILL_CHARS] знаков и [FILL_ITEMS] абзацев на запрос. */
+    const val FILL_ENABLED = "sound_fill_enabled"
+    const val DRAMA_ENABLED = "sound_drama_enabled"
+    const val FILL_SCALE = "sound_fill_scale"
     const val FILL_CHARS = 3000
     const val FILL_ITEMS = 12
     fun fillChunks(empty: List<Int>, paragraphs: List<EpubBook.Paragraph>): List<List<Int>> {
@@ -422,7 +425,10 @@ internal object SceneMarking {
              /** Тип места абзаца от GLiNER: (код акустики, уверенность); добирает пропущенную акустику. */
              localType: ((Int) -> Pair<String, Float>?)? = null,
              eventProgress: (String, Int, Int) -> Unit = { _, _, _ -> },
-             cache: SceneBatchCache? = null): Result {
+             cache: SceneBatchCache? = null,
+             fillScale: Int = SoundPass.DEFAULT_SCALE,
+             fillCached: ((String) -> Boolean)? = null,
+             eventResult: (String, Int, Int) -> Unit = { _, _, _ -> }): Result {
         val batches = batches(paragraphs, density)
         fun localHint(batch: List<Int>) = hint?.let { h -> runCatching { h(batch) }.getOrNull() }
         val slots = if (cache != null && cache.migrated > 0) batches.associate { batch ->
@@ -578,17 +584,23 @@ internal object SceneMarking {
         // Добивка: абзацы, где не нашлось ни одного события. Короткий отдельный запрос только про них — основная
         // разметка не размывается, промпт остаётся маленьким.
         runCatching {
+            if (fill == null) return@runCatching
+            val used = rawEvents.mapTo(HashSet()) { it.at }
             val empty = paragraphs.indices.filter { i ->
-                rawEvents.none { it.at == i } && paragraphs[i].text.trim().length >= 80
+                i !in used && paragraphs[i].text.trim().length >= 80
             }
-            if (empty.isNotEmpty() && fill != null) {
+            if (empty.isNotEmpty()) {
                 log("Fill pass: ${empty.size} paragraphs without events")
-                val chunks = fillChunks(empty, paragraphs)
+                fun requestText(chunk: List<Int>) = fillPrompt(
+                    chunk.map { "[${it + 1}] ${paragraphs[it].text}" }, chunk.first() + 1)
+                val chunks = SoundPass.plan(fillChunks(empty, paragraphs), fillScale, fillCached?.let { probe ->
+                    { chunk -> check(); probe(requestText(chunk)) }
+                })
                 for ((i, chunk) in chunks.withIndex()) {
                     check()
                     eventProgress("абзацы без событий", i, chunks.size)
-                    val numbered = chunk.map { "[${it + 1}] ${paragraphs[it].text}" }
-                    val raw = runCatching { fill!!(fillPrompt(numbered, chunk.first() + 1)) }.getOrElse { e ->
+                    val beforeFill = rawEvents.size
+                    val raw = runCatching { fill(requestText(chunk)) }.getOrElse { e ->
                         if (e is java.util.concurrent.CancellationException) throw e
                         ""
                     }
@@ -610,6 +622,7 @@ internal object SceneMarking {
                             com.brahmadeo.supertonic.tts.books.Aliases.learn(rawKind, kind)
                         rawEvents += Raw(at, quote, kind, sound, distance = distanceOf(e))
                     }
+                    eventResult("Допоиск", ev.length(), rawEvents.size - beforeFill)
                 }
             }
         }.onFailure { if (it is java.util.concurrent.CancellationException) throw it }
@@ -648,6 +661,7 @@ internal object SceneMarking {
                     val sound = e.optString("sound").let { forGenerator(it, 6, 200, translate) }.orEmpty()
                     candidates += Raw(at, quote, kind.ifEmpty { rawKind.trim().lowercase() }, sound, soft = true, distance = distanceOf(e))
                 }
+                eventResult("Спектакль · кандидаты", ev.length(), candidates.size)
                 if (candidates.isEmpty()) continue
                 offered += candidates.size
                 check()
@@ -656,7 +670,9 @@ internal object SceneMarking {
                     .getOrElse { e -> if (e is java.util.concurrent.CancellationException) throw e; "" }
                 val ok = runCatching { JSONObject(answer.substring(answer.indexOf('{'), answer.lastIndexOf('}') + 1)).optJSONArray("ok") }.getOrNull()
                     ?.let { a -> (0 until a.length()).map { a.optInt(it) }.toSet() }.orEmpty()
+                val beforeCheck = added
                 candidates.forEachIndexed { i, c -> if (i + 1 in ok) { rawEvents += c; added++ } }
+                if (answer.isNotBlank()) eventResult("Проверка", ok.size, added - beforeCheck)
             }
             log("Drama pass: offered $offered, kept $added")
         }.onFailure { if (it is java.util.concurrent.CancellationException) throw it }

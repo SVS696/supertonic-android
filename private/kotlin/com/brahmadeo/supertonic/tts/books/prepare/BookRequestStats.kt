@@ -43,7 +43,9 @@ internal class BookRequestStats(private val log: (String) -> Unit = {}) {
         log("request=$sent attempt=$attempt start")
     }
 
-    fun accepted() {
+    fun accepted(corrected: Boolean = false) {
+        if (corrected && attemptNumber > 1)
+            lastFailure = "\nИсправлено повторной попыткой: №${sent - 1} → №$sent"
         completed++
         show("Ответ принят: $active")
     }

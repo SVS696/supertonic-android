@@ -71,6 +71,7 @@ object LlmProviders {
      * and its «Остановить» must not interrupt the reader's stress/role requests. */
     internal class CloudCancellation {
         internal var usage: BookTokenUsage? = null
+        @Volatile internal var stage = ""
         private val connections = java.util.concurrent.ConcurrentHashMap.newKeySet<HttpURLConnection>()
         @Volatile private var cancelled = false
         fun check() { if (cancelled) throw kotlinx.coroutines.CancellationException("Подготовка остановлена") }
@@ -82,7 +83,8 @@ object LlmProviders {
     }
     @Volatile private var bookTokens = BookTokenUsage()
     internal fun resetBookUsage(scope: CloudCancellation) { bookTokens = BookTokenUsage(); scope.usage = bookTokens }
-    fun bookUsage() = bookTokens.summary()
+    internal fun bookStage(scope: CloudCancellation, stage: String) { scope.stage = stage }
+    fun bookUsage() = bookTokens.run { listOf(summary(), stages()).filter(String::isNotEmpty).joinToString("\n") }
 
     private fun http(url: String, key: String, body: JSONObject? = null, gemini: Boolean = false, deadlineMs: Long = 12000,
                      cancellation: CloudCancellation? = null, allowHttp: Boolean = false, activity: CodexActivity? = null): JSONObject {
@@ -94,6 +96,8 @@ object LlmProviders {
         val expired = java.util.concurrent.atomic.AtomicBoolean()
         // A book POST has no absolute deadline. Other providers may be silent until the last byte;
         // use transport inactivity there and leave the user-configured session guard in charge.
+        val stage = cancellation?.stage.orEmpty()
+        val startedAt = System.currentTimeMillis()
         val bookPost = cancellation?.usage != null && body != null && !url.endsWith("/api/show")
         val watchdog = when {
             activity != null -> timer.scheduleWithFixedDelay({
@@ -137,7 +141,9 @@ object LlmProviders {
             cancellation?.check()
             check(!expired.get()) { "LLM превышен лимит запроса" }
             return response.also {
-                if (body != null && !url.endsWith("/api/show")) cancellation?.usage?.record(it)
+                if (body != null && !url.endsWith("/api/show")) cancellation?.usage?.record(
+                    it, stage, if (url.equals("https://ollama.com/api/chat", true)) body.optString("model") else "", startedAt
+                )
             }
         } catch (e: java.io.IOException) {
             // Сторож срока рвёт соединение — это «превышен лимит запроса», а не обрыв сети («Socket closed»).
