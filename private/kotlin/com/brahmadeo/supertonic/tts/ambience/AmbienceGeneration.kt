@@ -26,7 +26,10 @@ import kotlinx.coroutines.flow.asStateFlow
  */
 object AmbienceGeneration {
     data class State(val running: Boolean = false, val book: Long? = null, val done: Int = 0, val total: Int = 0,
-                     val place: String = "", val message: String = "")
+                     val place: String = "", val message: String = "", val backgroundRestricted: Boolean = false)
+
+    internal fun restricted() = State(message = "Android ограничил фоновую работу. Готовые клипы сохранены.",
+        backgroundRestricted = true)
 
     const val ACTION_BOOK = "com.brahmadeo.supertonic.tts.ambience.BOOK"
     const val ACTION_PACKAGE = "com.brahmadeo.supertonic.tts.ambience.PACKAGE"
@@ -52,7 +55,8 @@ object AmbienceGeneration {
                 val running = intent.getBooleanExtra("running", false)
                 val book = intent.getLongExtra("book", -1L)
                 mutable.value = State(running, book.takeIf { it >= 0 }, intent.getIntExtra("done", 0), intent.getIntExtra("total", 0),
-                    intent.getStringExtra("place").orEmpty(), intent.getStringExtra("message").orEmpty())
+                    intent.getStringExtra("place").orEmpty(), intent.getStringExtra("message").orEmpty(),
+                    intent.getBooleanExtra("backgroundRestricted", false))
                 // The night book queue waited for this NPU compilation: it goes on now.
                 if (!running && intent.getBooleanExtra("compiled", false)) com.brahmadeo.supertonic.tts.books.prepare.BookQueue.resume(ctx)
                 // A record of what reached the main process (the log is cut by the firmware): proves the screens get it.
@@ -105,7 +109,8 @@ object AmbienceGeneration {
             true
         } catch (e: Exception) {
             android.util.Log.w("AmbienceGen", "startForegroundService failed: ${e.javaClass.simpleName}: ${e.message}")
-            mutable.value = State(message = "Не удалось запустить фоновую службу")
+            mutable.value = if (e is IllegalStateException) restricted()
+                else State(message = "Не удалось запустить фоновую службу")
             false
         }
     }
@@ -139,11 +144,10 @@ object AmbienceGeneration {
 
     fun stop() {
         val ctx = app ?: return
-        // A cancel goes to the worker as a foreground service (the app is in the foreground when the user taps Stop);
-        // if even that is refused, the service is stopped outright — finished clips are already on disk.
-        val intent = Intent(ctx, AmbienceGenerationService::class.java).setAction(ACTION_STOP)
-        runCatching { ContextCompat.startForegroundService(ctx, intent) }
-            .onFailure { runCatching { ctx.stopService(intent) } }
+        // Never start (or promote) a dataSync service just to cancel it. The quota may be exhausted.
+        if (!mutable.value.running) return
+        runCatching { ctx.stopService(Intent(ctx, AmbienceGenerationService::class.java)) }
+            .onFailure { android.util.Log.w("AmbienceGen", "stopService: ${it.javaClass.simpleName}") }
     }
 
     /** The service reports here from its own process: nothing is shared but these extras. */
@@ -152,6 +156,7 @@ object AmbienceGeneration {
             context.sendBroadcast(Intent(ACTION_STATE).setPackage(context.packageName)
                 .putExtra("running", state.running).putExtra("book", state.book ?: -1L)
                 .putExtra("done", state.done).putExtra("total", state.total)
+                .putExtra("backgroundRestricted", state.backgroundRestricted)
                 .putExtra("place", state.place).putExtra("message", state.message).putExtra("compiled", compiled))
         }
     }
@@ -161,6 +166,7 @@ class AmbienceGenerationService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var wake: PowerManager.WakeLock? = null
     private var job: Job? = null
+    private val reports = SoundReportGate()
     @Volatile private var stopped = false
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -168,17 +174,23 @@ class AmbienceGenerationService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null) { stopSelf(); return START_NOT_STICKY }
         if (intent.action == AmbienceGeneration.ACTION_STOP) {
-            // Still satisfies the foreground-service contract of the start that brought us here.
-            startForeground(4208, notification(AmbienceGeneration.State(true, null, place = "Остановка")))
+            // PendingIntent.getService from an existing notification; no new foreground start.
             stopped = true
-            AmbienceGeneration.publish(this, AmbienceGeneration.State(message = "Остановлено; готовое сохранено"))
+            report(AmbienceGeneration.State(message = "Остановлено; готовое сохранено"))
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
         }
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel("ambience_generation", "Фоновые звуки", NotificationManager.IMPORTANCE_LOW))
-        startForeground(4208, notification(AmbienceGeneration.State(true, null, place = "Подготовка")))
+        try {
+            startForeground(4208, notification(AmbienceGeneration.State(true, null, place = "Подготовка")))
+        } catch (e: IllegalStateException) {
+            // ForegroundServiceStartNotAllowedException can arrive here, after the caller returned.
+            android.util.Log.w("AmbienceGen", "startForeground: ${e.javaClass.simpleName}")
+            restricted()
+            return START_NOT_STICKY
+        }
         // Экран погаснет — прошивка (Huawei, OnePlus…) не заморозит генерацию, пока играет беззвучная дорожка.
         if (!keepAlive) { keepAlive = true; com.brahmadeo.supertonic.tts.utils.SilentKeepAlive.start() }
         holdWake()
@@ -232,8 +244,10 @@ class AmbienceGenerationService : Service() {
     }
 
     private fun report(state: AmbienceGeneration.State, compiled: Boolean = false) {
-        AmbienceGeneration.publish(this, state, compiled)
-        if (state.running) (getSystemService(NotificationManager::class.java)).notify(4208, notification(state))
+        reports.send(state.running) {
+            AmbienceGeneration.publish(this, state, compiled)
+            if (state.running) getSystemService(NotificationManager::class.java).notify(4208, notification(state))
+        }
     }
 
     private suspend fun book(book: Long) {
@@ -296,15 +310,20 @@ class AmbienceGenerationService : Service() {
             .addAction(android.R.drawable.ic_media_pause, "Остановить", stop).build()
     }
 
-    override fun onTimeout(startId: Int, fgsType: Int) {
+    override fun onTimeout(startId: Int, fgsType: Int) = restricted()
+
+    private fun restricted() {
+        // Publish before the worker sees cancellation, otherwise it may win with a manual stop.
+        report(AmbienceGeneration.restricted())
         stopped = true
-        report(AmbienceGeneration.State(message = "Android ограничил время работы службы звуков. Готовые клипы сохранены."))
         stopSelf()
     }
 
     private var keepAlive = false
 
     override fun onDestroy() {
+        stopped = true
+        report(AmbienceGeneration.State(message = "Остановлено; готовое сохранено"))
         if (keepAlive) { keepAlive = false; com.brahmadeo.supertonic.tts.utils.SilentKeepAlive.stop() }
         job?.cancel()
         scope.cancel()

@@ -81,13 +81,18 @@ object BookPreparation {
     /** Звуки книги в изолированном процессе ":soundgen" (с запасным фолбэком в свой поток), пока основной поток
      * задаёт вопросы LLM. [finish] ждёт и возвращает итог для сообщения, [abort] останавливает (готовые клипы
      * сохраняются: «Создать фоновые звуки» продолжит с места). */
-    private class SoundsInParallel(val ctx: Context, val pkg: BookPackage, val cancel: LlmProviders.CloudCancellation, val startedAt: Long) {
+    private class SoundsInParallel(val ctx: Context, val pkg: BookPackage, val cancel: LlmProviders.CloudCancellation, val startedAt: Long, val scheduled: Boolean) {
         @Volatile private var stopped = false
         @Volatile private var note = ""
         @Volatile private var failure: Throwable? = null
         @Volatile private var isolated = false
         private val thread = Thread({
             try {
+                // A JobScheduler grant is not permission to start another dataSync service.
+                if (scheduled) {
+                    note = generateSounds(ctx, pkg, cancel, startedAt) { cancel.isCancelled || stopped }
+                    return@Thread
+                }
                 val scenesFile = File(ctx.cacheDir, "soundgen-${pkg.contentSha256.take(16)}.json")
                 val launched = runCatching {
                     scenesFile.writeText(pkg.scenes.toJson().toString())
@@ -110,9 +115,14 @@ object BookPreparation {
                         Thread.sleep(500)
                         lastState = com.brahmadeo.supertonic.tts.ambience.AmbienceGeneration.state.value
                     }
+                    if (lastState.backgroundRestricted && !stopped) androidLimit(cancel)
                     note = lastState.message.ifBlank { "Фоновые звуки созданы. " }.let { if (it.endsWith(" ")) it else "$it " }
                 } else {
                     runCatching { scenesFile.delete() }
+                    if (com.brahmadeo.supertonic.tts.ambience.AmbienceGeneration.state.value.backgroundRestricted && !stopped) {
+                        androidLimit(cancel)
+                        return@Thread
+                    }
                     note = generateSounds(ctx, pkg, cancel, startedAt) { runCatching { cancel.check() }.isFailure || stopped }
                 }
             }
@@ -184,6 +194,8 @@ object BookPreparation {
     val soundResults: kotlinx.coroutines.flow.StateFlow<String> = soundStats
     internal val completedRequests get() = stats.completed
     internal val startedRequests get() = stats.started
+    @Volatile private var checkpoint: (() -> Unit)? = null
+    @Volatile private var interrupted: LlmProviders.CloudCancellation? = null
     @Volatile private var stopReason = ""
     private fun stoppedMessage() = stopReason.ifEmpty { "Подготовка остановлена." } +
         " Готовые ответы сохранены. Можно запустить книгу снова."
@@ -230,15 +242,30 @@ object BookPreparation {
             ContextCompat.startForegroundService(ctx, Intent(ctx, BookPreparationService::class.java)
                 .apply { if (uri.scheme == "file") putExtra("queue_file", uri.path) else setData(uri) }.putExtra("book_consent", BookCloudPolicy.consent(source)).putExtra("thinking", source.thinking).putExtra("replies", replies).putExtra("replies_for", repliesFor).putExtra("smart", smart).putExtra("scenes", scenes).putExtra("text", text).putExtra("sounds", withSounds).putExtra("designed_voices", designedVoices))
         } catch (t: Exception) {
+            if (AndroidBookPause.restricted(t) && repliesFor < 0) {
+                execute(ctx, uri, source.thinking, replies, repliesFor, smart, scenes, text, withSounds, designedVoices,
+                    BookCloudPolicy.consent(source), denied = true)
+                return true
+            }
             pendingSource = null; cancellation = null; mutable.value = State(message = "Не удалось запустить фоновую подготовку; откройте Skaz и повторите.")
             throw t
         }
         return true
     }
 
+    @Synchronized internal fun recover(ctx: Context, entry: BookQueue.Entry): Boolean {
+        if (job != null || mutable.value.running || !AndroidBookPause.eligible(entry)) return false
+        execute(ctx, Uri.fromFile(entry.file), entry.thinking, entry.replies, -1, entry.smart, entry.scenes,
+            entry.text, entry.withSounds, entry.designedVoices, entry.permission, scheduled = true)
+        return job != null
+    }
+
+    @Synchronized internal fun recoveryWorker() = job
+
     /** Called by the foreground service, also when Android redelivers its intent after process death. */
     @Synchronized internal fun execute(context: Context, uri: Uri, thinking: Boolean, replies: Boolean = true, repliesFor: Long = -1, smart: Boolean = false,
-                                       scenes: Boolean = false, text: Boolean = false, withSounds: Boolean = true, designedVoices: Boolean = false, permission: String = "") {
+                                       scenes: Boolean = false, text: Boolean = false, withSounds: Boolean = true, designedVoices: Boolean = false, permission: String = "",
+                                       scheduled: Boolean = false, denied: Boolean = false) {
         if (job != null) return
         val ctx = context.applicationContext
         val source = pendingSource ?: try { BookCloudPolicy.resolve(source(ctx, allowLibrary = true).withThinking(thinking), permission) } catch (_: Exception) {
@@ -257,13 +284,22 @@ object BookPreparation {
         soundStats.value = ""
         LlmProviders.resetBookUsage(cancel)
         mutable.value = State(running = true, stage = "Копирование книги", startedAt = startedAt)
+        // An existing queue entry only needs a small atomic metadata write. Persist it before
+        // returning from onTimeout, even when a native operation delays the worker's finally.
+        val pinned = java.util.concurrent.atomic.AtomicReference(emptyList<String>())
+        checkpoint = if (uri.scheme == "file" && repliesFor < 0 && !scheduled) ({
+            BookQueue.checkpoint(ctx, uri, pinned.get())
+        }) else null
+        if (denied) androidLimit(cancel)
         job = scope.launch(start = CoroutineStart.LAZY) {
             var temp: File? = null
+            var copied = false
             var paused: BookQueue.Entry? = null
             var stopped = false
             var sounds: SoundsInParallel? = null
             try {
                 run {
+                    cancel.check()
                     // A previous process may have died before its finally block.
                     ctx.cacheDir.listFiles()?.filter { it.isFile && it.name.startsWith("book-prep-") }?.forEach { it.delete() }
                     temp = File.createTempFile("book-prep-", ".book", ctx.cacheDir)
@@ -275,6 +311,7 @@ object BookPreparation {
                             size += n; require(size <= EpubBook.MAX_BYTES) { "Файл книги больше 50 МБ" }; output.write(buf, 0, n)
                         }
                     } } ?: error("Не удалось открыть книгу")
+                    copied = true
                     val names = ctx.assets.open("names_ru.tsv").bufferedReader().useLines { RussianNames.load(it).keys }
                     effortHint = null
                     val morph = com.brahmadeo.supertonic.tts.local.LocalRussianAssets.openTable(ctx, "book_morph_ru.tsv").useLines { BookMorph.load(it) }
@@ -299,6 +336,7 @@ object BookPreparation {
                         mkdirs(); setLastModified(System.currentTimeMillis())
                     }
                     val folder = File(cacheRoot(ctx), "markup-v3-${plan.fileSha}").apply { mkdirs() }
+                    pinned.set(listOf(folder.name, modelFolder.name))
                     // Срок кэша считается от последнего использования: книга, которую готовят, не устаревает.
                     folder.setLastModified(System.currentTimeMillis())
                     if (repliesFor >= 0) {
@@ -496,7 +534,7 @@ object BookPreparation {
                     if (withSounds && sceneResult != null && (sceneResult.index.locations.isNotEmpty() || sceneResult.index.moods.moods.isNotEmpty())) {
                         val early = BookPackage.parse(json)
                         com.brahmadeo.supertonic.tts.ambience.AmbienceBook.sync(ctx, early.contentSha256, early.scenes)
-                        sounds = SoundsInParallel(ctx, early, cancel, startedAt).also { it.start() }
+                        sounds = SoundsInParallel(ctx, early, cancel, startedAt, scheduled).also { it.start() }
                     }
                     var marking: ReplyMarking.Result? = null
                     if (replies) {
@@ -628,14 +666,26 @@ object BookPreparation {
                 if (!stopped) report(ctx, t)
                 mutable.value = State(message = if (stopped) stoppedMessage() else safeError(t) + " [${t.javaClass.simpleName}]")
             } finally {
+                // Persist before waiting for a native sound worker. Do not copy a partial picker file.
+                if (interrupted === cancel && repliesFor < 0 && mutable.value.bookId == null && paused?.needsApproval.isNullOrEmpty()) {
+                    val resumeUri = paused?.let { Uri.fromFile(it.file) } ?: uri
+                    val entry = runCatching {
+                        BookQueue.pause(ctx, resumeUri, temp.takeIf { copied }, replies, smart, scenes, text, thinking,
+                            AndroidBookPause.REASON, designedVoices, withSounds, BookCloudPolicy.consent(source), androidFolders = pinned.get())
+                    }.onFailure { report(ctx, it) }.getOrNull()
+                    if (entry != null) paused = entry
+                    stopped = entry == null
+                    mutable.value = State(message = if (stopped) "Не удалось поставить книгу в очередь. Кэш сохранён. Откройте книгу снова."
+                        else "Пауза Android. Готовые пакеты сохранены. Продолжу автоматически, когда система разрешит работу.")
+                }
                 // Пауза, остановка или ошибка посреди LLM-этапов: звуки останавливаются, готовые клипы остаются.
                 sounds?.abort()
                 soundLine = ""
                 temp?.delete()
                 runCatching { ctx.contentResolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
                 synchronized(this@BookPreparation) {
-                    ctx.stopService(Intent(ctx, BookPreparationService::class.java))
-                    job = null; cancellation = null
+                    if (!scheduled && !denied) ctx.stopService(Intent(ctx, BookPreparationService::class.java))
+                    job = null; cancellation = null; interrupted = null; checkpoint = null
                 }
                 val queueUri = paused?.let { Uri.fromFile(it.file) } ?: uri
                 BookQueue.finished(ctx, queueUri, mutable.value.bookId != null, paused = paused != null, stopped = stopped,
@@ -687,7 +737,8 @@ object BookPreparation {
     @Synchronized fun expireCache(ctx: Context) {
         if (mutable.value.running) return
         val limit = System.currentTimeMillis() - CACHE_DAYS * 24L * 60 * 60 * 1000
-        cacheRoot(ctx).listFiles()?.filter { it.isDirectory && it.lastModified() < limit }?.forEach {
+        val pinned = BookQueue.refresh(ctx).filter { it.paused || it.needsApproval.isNotBlank() }.flatMap { it.pinned }.toSet()
+        cacheRoot(ctx).listFiles()?.filter { it.isDirectory && it.lastModified() < limit && it.name !in pinned }?.forEach {
             it.deleteRecursively()
             PreparationCache.changed()
         }
@@ -727,11 +778,18 @@ object BookPreparation {
     fun stop() = stopWithReason("", cancellation)
 
     // Never wait on the package import lock or on a blocking HTTP disconnect from Android's main thread.
-    internal fun stopWithReason(reason: String, run: LlmProviders.CloudCancellation?) {
+    internal fun androidLimit(run: LlmProviders.CloudCancellation?) =
+        stopWithReason(AndroidBookPause.REASON, run, systemPause = true)
+
+    internal fun stopWithReason(reason: String, run: LlmProviders.CloudCancellation?, systemPause: Boolean = false) {
         if (run == null) return
         synchronized(run) {
             val state = mutable.value
             if (run !== cancellation || !state.running || run.isCancelled) return
+            if (systemPause) {
+                interrupted = run
+                runCatching { checkpoint?.invoke() }.onFailure { Log.w("BookPrep", "Queue checkpoint failed", it) }
+            }
             stopReason = reason
             run.requestStop()
             mutable.compareAndSet(state, state.copy(stage = "Остановка… $reason".trimEnd()))

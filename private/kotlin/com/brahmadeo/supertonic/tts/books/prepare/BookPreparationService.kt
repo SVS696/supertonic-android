@@ -36,7 +36,14 @@ class BookPreparationService : Service() {
             ?: run { stopSelf(); return START_NOT_STICKY }
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel("book_preparation", "Подготовка книг", NotificationManager.IMPORTANCE_LOW))
-        startForeground(4207, notification(BookPreparation.State(true, "Подготовка книги")))
+        try {
+            startForeground(4207, notification(BookPreparation.State(true, "Подготовка книги")))
+        } catch (e: RuntimeException) {
+            if (!AndroidBookPause.restricted(e)) throw e
+            execute(uri, intent, denied = true)
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         if (wake?.isHeld != true) wake = (getSystemService(POWER_SERVICE) as PowerManager)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Skaz:BookPreparation").apply { setReferenceCounted(false); acquire(20 * PreparationGuard.MINUTE) }
         if (!keepAlive) { keepAlive = true; com.brahmadeo.supertonic.tts.utils.SilentKeepAlive.start() }
@@ -47,10 +54,7 @@ class BookPreparationService : Service() {
                 if (state.running) { manager.notify(4207, notification(state, live)); delay(1000) }
             }
         }
-        BookPreparation.execute(this, uri, intent.getBooleanExtra("thinking", true), intent.getBooleanExtra("replies", true),
-            intent.getLongExtra("replies_for", -1), intent.getBooleanExtra("smart", false), intent.getBooleanExtra("scenes", false),
-            intent.getBooleanExtra("text", false), intent.getBooleanExtra("sounds", true), intent.getBooleanExtra("designed_voices", false),
-            intent.getStringExtra("book_consent").orEmpty())
+        execute(uri, intent)
         cancellation = BookPreparation.cancellationScope()
         if (limit == null) limit = scope.launch {
             val minutes = getSharedPreferences("book_preparation", MODE_PRIVATE)
@@ -84,6 +88,13 @@ class BookPreparationService : Service() {
         return START_REDELIVER_INTENT
     }
 
+    private fun execute(uri: android.net.Uri, intent: Intent, denied: Boolean = false) {
+        BookPreparation.execute(this, uri, intent.getBooleanExtra("thinking", true), intent.getBooleanExtra("replies", true),
+            intent.getLongExtra("replies_for", -1), intent.getBooleanExtra("smart", false), intent.getBooleanExtra("scenes", false),
+            intent.getBooleanExtra("text", false), intent.getBooleanExtra("sounds", true), intent.getBooleanExtra("designed_voices", false),
+            intent.getStringExtra("book_consent").orEmpty(), denied = denied)
+    }
+
     private fun notification(state: BookPreparation.State, live: BookLiveStatus? = null): android.app.Notification {
         val open = PendingIntent.getActivity(this, 0, Intent(this, BooksActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val stop = PendingIntent.getService(this, 0, Intent(this, BookPreparationService::class.java).setAction("stop"), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
@@ -100,7 +111,7 @@ class BookPreparationService : Service() {
             .setProgress(total, done, total == 0)
             .addAction(android.R.drawable.ic_media_pause, "Остановить", stop).build()
     }
-    override fun onTimeout(startId: Int, fgsType: Int) { BookPreparation.stopWithReason("Android ограничил время фоновой работы.", cancellation); stopSelf() }
+    override fun onTimeout(startId: Int, fgsType: Int) { BookPreparation.androidLimit(cancellation); stopSelf() }
     override fun onDestroy() {
         BookPreparation.stopWithReason("Служба подготовки остановлена.", cancellation)
         scope.cancel()

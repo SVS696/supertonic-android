@@ -23,7 +23,7 @@ object BookQueue {
                      val thinking: Boolean, val failures: Int, val text: Boolean = false,
                      /** На паузе: облако отказало (лимит, токены, сеть); причина и когда продолжить сама. */
                      val pausedReason: String? = null, val resumeAt: Long = 0L, val pauses: Int = 0, val designedVoices: Boolean = false, val withSounds: Boolean = false,
-                     val stopped: Boolean = false, val permission: String = "", val needsApproval: String = "") {
+                     val stopped: Boolean = false, val permission: String = "", val needsApproval: String = "", val androidPause: Boolean = false, val pinned: List<String> = emptyList()) {
         val paused: Boolean get() = needsApproval.isEmpty() && !stopped && pausedReason != null
         fun canStart(now: Boolean) = needsApproval.isEmpty() && failures < MAX_FAILURES && (now || (!paused && !stopped))
     }
@@ -64,7 +64,8 @@ object BookQueue {
                 o.optBoolean("thinking", true), o.optInt("failures"), o.optBoolean("text"),
                 o.optString("paused").takeIf { it.isNotEmpty() }, o.optLong("resume_at"), o.optInt("pauses"), o.optBoolean("designed_voices"), o.optBoolean("sounds", prefs(context).getBoolean("scenes_sounds", false)),
                 o.optBoolean("stopped"), o.optString("permission"),
-                if (o.has("permission")) o.optString("needsApproval") else "Подтвердите настройки после обновления")
+                if (o.has("permission")) o.optString("needsApproval") else "Подтвердите настройки после обновления",
+                o.optBoolean("android_pause"), o.optJSONArray("pinned")?.let { a -> List(a.length()) { a.optString(it) } }.orEmpty())
         }.getOrNull() }?.sortedBy { it.id }.orEmpty()
         mutable.value = list
         return list
@@ -93,7 +94,7 @@ object BookQueue {
     /** Пауза подготовки из-за облака: книга [uri] (из очереди — та же запись; иначе копия [copy] или самого файла)
      * встаёт в очередь «на паузе» и продолжится сама через 1 / 5 / 15 / 30 мин, потом раз в час ([BookResumeJob]). */
     fun pause(context: Context, uri: Uri, copy: File?, replies: Boolean, smart: Boolean, scenes: Boolean, text: Boolean,
-              thinking: Boolean, reason: String, designedVoices: Boolean = false, withSounds: Boolean = false, permission: String = "", manual: Boolean = false): Entry {
+              thinking: Boolean, reason: String, designedVoices: Boolean = false, withSounds: Boolean = false, permission: String = "", manual: Boolean = false, androidFolders: List<String>? = null): Entry {
         val queued = queued(context, uri)
         val d = queued ?: File(dir(context), System.currentTimeMillis().toString()).apply { mkdirs() }
         val o = if (queued != null) readEntry(d) else {
@@ -112,7 +113,13 @@ object BookQueue {
         val pauses = o.optInt("pauses") + 1
         val delay = PAUSE_STEPS_MIN.getOrElse(pauses - 1) { PAUSE_STEPS_MIN.last() } * 60_000L
         o.put("stopped", manual).put("sounds", withSounds).put("permission", permission)
-        if (manual) {
+        o.remove("android_pause")
+        if (androidFolders != null) {
+            o.remove("needsApproval")
+            AndroidBookPause.save(o, System.currentTimeMillis(), androidFolders.ifEmpty {
+                o.optJSONArray("pinned")?.let { a -> List(a.length()) { a.optString(it) } }.orEmpty()
+            })
+        } else if (manual) {
             o.remove("paused")
             o.put("needsApproval", reason)
         } else {
@@ -130,9 +137,24 @@ object BookQueue {
     /** Книга на паузе, чья очередь продолжить настала (или любая — [now]): запускает её. */
     fun resumePaused(context: Context, now: Boolean = false): Boolean {
         if (BookPreparation.state.value.running || com.brahmadeo.supertonic.tts.ambience.AmbienceGeneration.state.value.running) return false
-        val next = refresh(context).filter { it.paused && (now || it.resumeAt <= System.currentTimeMillis()) }.minByOrNull { it.resumeAt } ?: return false
+        val next = refresh(context).filter { it.paused && (now || (!it.androidPause && it.resumeAt <= System.currentTimeMillis())) }.minByOrNull { it.resumeAt } ?: return false
         val source = runCatching { BookCloudPolicy.resolve(BookPreparation.source(context, allowLibrary = true).withThinking(next.thinking), next.permission) }.getOrNull() ?: return false
         return launch(context, next, source)
+    }
+
+    internal fun checkpoint(context: Context, uri: Uri, pinned: List<String>) {
+        val d = queued(context, uri) ?: return
+        val o = readEntry(d)
+        if (o.optString("needsApproval").isNotEmpty()) return
+        writeEntry(d, AndroidBookPause.save(o, System.currentTimeMillis(), pinned))
+        BookRecoveryJob.schedule(context)
+    }
+
+    @Synchronized internal fun recover(context: Context): Boolean {
+        if (BookPreparation.state.value.running || com.brahmadeo.supertonic.tts.ambience.AmbienceGeneration.state.value.running) return false
+        val next = refresh(context).filter(AndroidBookPause::eligible).minByOrNull { it.resumeAt } ?: return false
+        if (next.resumeAt > System.currentTimeMillis()) return false
+        return BookPreparation.recover(context, next)
     }
 
     fun remove(context: Context, id: String) {
@@ -214,8 +236,7 @@ object BookQueue {
             // «Остановить» не означает сбой книги и не разрешает ночной или отложенный перезапуск.
             if (directory != null) runCatching {
                 val entry = readEntry(directory)
-                entry.remove("paused")
-                writeEntry(directory, entry.put("stopped", true).put("chain", false))
+                writeEntry(directory, AndroidBookPause.manual(entry))
             }
             refresh(context)
             BookResumeJob.schedule(context)
@@ -287,7 +308,7 @@ class BookNightJob : JobService() {
  * зарядки и ночи — это не ночная очередь, а прерванная работа. */
 class BookResumeJob : JobService() {
     override fun onStartJob(params: JobParameters?): Boolean {
-        val due = BookQueue.refresh(this).any { it.paused && it.resumeAt <= System.currentTimeMillis() }
+        val due = BookQueue.refresh(this).any { it.paused && !it.androidPause && it.resumeAt <= System.currentTimeMillis() }
         val started = due && BookQueue.resumePaused(this)
         jobFinished(params, false)
         if (!started) {
@@ -315,10 +336,11 @@ class BookResumeJob : JobService() {
     companion object {
         private const val ID = 4212
         fun schedule(context: Context, minDelayMs: Long = 60_000L) {
+            BookRecoveryJob.schedule(context)
             val jobs = context.getSystemService(JobScheduler::class.java) ?: return
             jobs.cancel(ID)
             // A resumed entry keeps its pause metadata until it succeeds or pauses again. Do not schedule it twice.
-            val next = BookQueue.refresh(context).filter { it.paused && !BookQueue.isRunning(it.id) }.minOfOrNull { it.resumeAt } ?: return
+            val next = BookQueue.refresh(context).filter { it.paused && !it.androidPause && !BookQueue.isRunning(it.id) }.minOfOrNull { it.resumeAt } ?: return
             jobs.schedule(JobInfo.Builder(ID, ComponentName(context, BookResumeJob::class.java))
                 .setMinimumLatency((next - System.currentTimeMillis()).coerceAtLeast(minDelayMs))
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setPersisted(false).build())
