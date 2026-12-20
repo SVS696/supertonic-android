@@ -453,7 +453,7 @@ class SpeechDiagnosticsActivity : ComponentActivity() {
                     )
                     SupertonicTTS.setApplicationContext(this@SpeechDiagnosticsActivity)
                     val llmOnly="Она страда́ла. Теперь светло́, елка и все. Ты гото́в?"
-                    check(com.brahmadeo.supertonic.tts.utils.TextNormalizer().normalize(llmOnly,"ru",skipStress=true)==llmOnly)
+                    check(com.brahmadeo.supertonic.tts.utils.TextNormalizer().normalize(llmOnly,"ru",skipStress=true)==com.brahmadeo.supertonic.tts.utils.PunctuationPrefs.applyIntonation(llmOnly))
                     Log.i("SpeechCheck","LLM PRIORITY NORMALIZER PASSED: no dictionary stress or yo additions")
                     if(intent.getBooleanExtra("llm",false)) {
                         val result=com.brahmadeo.supertonic.tts.llm.LlmPreparation.test(this@SpeechDiagnosticsActivity,
@@ -461,7 +461,7 @@ class SpeechDiagnosticsActivity : ComponentActivity() {
                             "По-прежнему светло. Она страдала. Ты готов? Это не раз было.",traceSynthetic=true)
                         Log.i("SpeechCheck","LLM PROVIDER TEST provider=${result.provider} fallback=${result.fallback} ms=${result.elapsedMs} reason=${result.reason}")
                         if(!result.fallback) {
-                            check(com.brahmadeo.supertonic.tts.utils.TextNormalizer().normalize(result.text,"ru",skipStress=true)==result.text)
+                            check(com.brahmadeo.supertonic.tts.utils.TextNormalizer().normalize(result.text,"ru",skipStress=true)==com.brahmadeo.supertonic.tts.utils.PunctuationPrefs.applyIntonation(result.text))
                             Log.i("SpeechCheck","LLM SYNTHETIC RESULT: ${result.text}")
                         }
                     }

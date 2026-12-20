@@ -29,7 +29,6 @@ class TextNormalizer {
     private val ellipsisUnicodeRegex = Regex("…")
     private val ellipsisCollapseRegex = Regex("\\.\\s*\\.\\s*\\.+")
     private val ellipsisLeadingWsRegex = Regex("\\s+\\.{3,}")
-    private val doubleMarkRegex = Regex("(?<![?!])([?!])(?![?!])")
     // Force-space: letter (or combining mark) + one punctuation, NOT followed
     // by another punctuation. The negative lookahead is what keeps "..."
     // and "?!" intact — only single trailing marks like "что," "конец!"
@@ -248,9 +247,7 @@ class TextNormalizer {
         // Doubled question/exclamation marks. Only applies to a single mark —
         // we don't want to turn "!!" into "!!!" and so on. Run after ellipsis
         // normalization so the period collapse can't accidentally consume `?`.
-        if (PunctuationPrefs.strengthenIntonation) {
-            t = doubleMarkRegex.replace(t, "$1$1")
-        }
+        t = PunctuationPrefs.applyIntonation(t)
 
         // Force a space between a word and trailing punctuation so the model's
         // tokenizer sees a clean word token. Pre-dict in the pipeline means
@@ -334,7 +331,9 @@ class TextNormalizer {
         // and *before* number/accent passes so stressed Russian numbers don't
         // get double-`?` artefacts on the second cycle.
         val spaced = BookTextSpacing.normalize(text)
-        var inputText = if (skipStress) spaced else applyPunctuationTweaks(spaced)
+        // The prepared text and speaker spans have already been matched. Only change the
+        // synthesis copy, not the book, its lookup keys, stress marks or author punctuation.
+        val inputText = if (skipStress) PunctuationPrefs.applyIntonation(spaced) else applyPunctuationTweaks(spaced)
 
         // Pipeline for everything except Korean (whose tokenisation does not
         // play nicely with whole-word patches):

@@ -21,6 +21,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.withResumed
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.activity.viewModels
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -42,7 +43,6 @@ import com.brahmadeo.supertonic.tts.ui.MainScreen
 import com.brahmadeo.supertonic.tts.ui.theme.SupertonicTheme
 import com.brahmadeo.supertonic.tts.utils.AssetManager
 import com.brahmadeo.supertonic.tts.utils.UpdateChecker
-import com.brahmadeo.supertonic.tts.utils.UpdateInstaller
 import com.brahmadeo.supertonic.tts.utils.HistoryManager
 import com.brahmadeo.supertonic.tts.utils.LexiconManager
 import com.brahmadeo.supertonic.tts.utils.QueueManager
@@ -102,9 +102,10 @@ class MainActivity : ComponentActivity() {
     // Service
     private var playbackService: IPlaybackService? = null
     private var isBound = false
-    private var pendingUpdateFile: File? = null
-    private var awaitingInstallPermission = false
-    private var updateDownloadStarted = false
+    private val downloads: UpdateDownloadModel by viewModels()
+    private val installPermission = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        downloads.permissionResult(Build.VERSION.SDK_INT < 26 || packageManager.canRequestPackageInstalls())
+    }
 
     private val playbackListener = object : IPlaybackListener.Stub() {
         override fun onStateChanged(isPlaying: Boolean, hasContent: Boolean, isSynthesizing: Boolean) {
@@ -495,7 +496,9 @@ class MainActivity : ComponentActivity() {
                     val threadModel = AssetManager.getModelType(this@MainActivity)
                     var voicesVersion by remember { mutableIntStateOf(0) }
                     var cpuThreads by remember(threadModel) { mutableStateOf(com.brahmadeo.supertonic.tts.utils.EngineThreads.selected(this@MainActivity, threadModel)) }
-                    MainScreen(
+                    Column(Modifier.fillMaxSize()) {
+                        UpdateBanner()
+                        MainScreen(
                         modelType = threadModel,
                         onTeraVoicesChanged = { setupVoicesMap(viewModel.currentLang.value) },
                         hiddenVoiceCount = remember(threadModel, voicesVersion) { com.brahmadeo.supertonic.tts.utils.HiddenVoices.hidden(this@MainActivity, threadModel).size },
@@ -667,7 +670,8 @@ class MainActivity : ComponentActivity() {
                                 } catch (e: Exception) { e.printStackTrace() }
                             }
                         }
-                    )
+                        )
+                    }
                 }
             }
         }
@@ -678,13 +682,46 @@ class MainActivity : ComponentActivity() {
         // The author's voice may have been changed in the multi-voice settings: it is the main voice too.
         getSharedPreferences("SupertonicPrefs", MODE_PRIVATE).getString("selected_voice", null)?.let { viewModel.selectedVoiceFile.value = it }
         checkResumeState()
-        if (awaitingInstallPermission && Build.VERSION.SDK_INT >= 26) {
-            awaitingInstallPermission = false
-            if (packageManager.canRequestPackageInstalls()) {
-                pendingUpdateFile?.let { openPackageInstaller(it) }
-            } else {
-                pendingUpdateFile = null
-                updateDownloadStarted = false
+    }
+
+    @androidx.compose.runtime.Composable
+    private fun UpdateBanner() {
+        val current by downloads.state.collectAsState()
+        val state = current ?: return
+        val progress = state.progress
+        androidx.compose.material3.Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+            Column(Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Skaz SVS ${state.release.tag} · ${progress.label}", style = MaterialTheme.typography.titleSmall,
+                    color = if (state.failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
+                if (state.failed) {
+                    Row {
+                        TextButton(onClick = {
+                            if (downloads.state.value == state) {
+                                downloads.clear()
+                                downloadUpdate(state.release)
+                            }
+                        }) { Text("Повторить") }
+                        TextButton(onClick = { if (downloads.state.value == state) downloads.clear() }) { Text("Закрыть") }
+                    }
+                } else {
+                    val percent = progress.percent
+                    if (percent == null) androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth())
+                    else androidx.compose.material3.LinearProgressIndicator(progress = { percent / 100f }, modifier = Modifier.fillMaxWidth())
+                    if (progress.bytes > 0 || percent != null) Text(progress.detail(), style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
+        LaunchedEffect(state.ready) {
+            val apk = state.ready ?: return@LaunchedEffect
+            // Only a resumed activity can hand the file to the installer.
+            lifecycle.withResumed {
+                if (downloads.state.value == state) try {
+                    openPackageInstaller(apk)
+                } catch (e: Exception) {
+                    Log.e("MainActivity", "Installer launch failed", e)
+                    downloads.fail("Не удалось открыть установщик Android.")
+                }
             }
         }
     }
@@ -745,40 +782,17 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun downloadUpdate(update: UpdateChecker.Update) {
-        if (updateDownloadStarted) return
         if (update.apkUrl == null || update.apkSha256 == null) {
             viewModel.availableUpdate.value = update
             return
         }
-        updateDownloadStarted = true
-        Toast.makeText(this, R.string.update_downloading, Toast.LENGTH_SHORT).show()
-        val appCtx = applicationContext
-        lifecycleScope.launch(Dispatchers.IO) {
-            try {
-                val apk = UpdateInstaller.download(appCtx, update)
-                withContext(Dispatchers.Main) {
-                    if (!isFinishing && !isDestroyed) {
-                        pendingUpdateFile = apk
-                        openPackageInstaller(apk)
-                    }
-                }
-            } catch (t: Throwable) {
-                Log.e("MainActivity", "Update download failed", t)
-                withContext(Dispatchers.Main) {
-                    updateDownloadStarted = false
-                    if (!isFinishing && !isDestroyed) {
-                        Toast.makeText(this@MainActivity, R.string.update_download_failed, Toast.LENGTH_LONG).show()
-                        viewModel.availableUpdate.value = update
-                    }
-                }
-            }
-        }
+        downloads.start(applicationContext, update)
     }
 
     private fun openPackageInstaller(apk: File) {
         if (android.os.Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
-            awaitingInstallPermission = true
-            startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+            downloads.waitForPermission()
+            installPermission.launch(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                 Uri.parse("package:$packageName")))
             return
         }
@@ -788,8 +802,7 @@ class MainActivity : ComponentActivity() {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         startActivity(intent)
-        pendingUpdateFile = null
-        updateDownloadStarted = false
+        downloads.clear()
     }
 
     private fun loadPreferences() {

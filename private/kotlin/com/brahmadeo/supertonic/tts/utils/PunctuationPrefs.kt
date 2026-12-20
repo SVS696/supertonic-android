@@ -67,6 +67,11 @@ object PunctuationPrefs {
         save(context, KEY_TIGHT_QUESTION, value)
     }
 
+    private val singleMark = Regex("(?<![?!])([?!])(?![?!])")
+
+    internal fun applyIntonation(text: String): String =
+        if (strengthenIntonation) singleMark.replace(text, "$1$1") else text
+
     fun setStrengthenIntonation(context: Context, value: Boolean) {
         strengthenIntonation = value
         save(context, KEY_DOUBLE_MARKS, value)
