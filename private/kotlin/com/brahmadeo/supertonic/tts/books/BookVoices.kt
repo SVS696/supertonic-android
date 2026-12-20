@@ -52,9 +52,12 @@ object BookVoices {
         if (enabled) setModels(ctx, book, (models(ctx, book).filter { BookVoiceCatalog.ready(ctx, it) } + AssetManager.POCKET_MODEL).distinct())
         redistribute(ctx, book)
     }
+    internal fun activeModels(selected: List<String>, russianPack: Boolean): List<String> =
+        if (russianPack) (selected + AssetManager.POCKET_MODEL).distinct() else selected
+
     fun available(ctx: Context, book: Long): List<String> {
         val enabled = packEnabled(ctx, book)
-        val active = (models(ctx, book) + if (enabled) listOf(AssetManager.POCKET_MODEL) else emptyList()).distinct()
+        val active = activeModels(models(ctx, book), enabled)
         val result = if (configured(ctx, book) || enabled) BookVoiceCatalog.voices(ctx, active) else AssetManager.russianVoices(ctx)
         val embeddedSources = BookVoiceBundle.sources(ctx, book)
         return (result.filter { (enabled || !VoiceAge.designed(it)) && it !in embeddedSources } + BookVoiceBundle.voices(ctx, book)).distinct()

@@ -628,6 +628,7 @@ class BooksActivity : ComponentActivity() {
         val taken = remember(book, revision) { BookVoices.taken(this, book, pkg) }
         val free = { current: String? -> voices.filter { it == current || it !in taken } }
         val packOn = remember(book, revision) { BookVoices.packEnabled(this, book) }
+        val activeModels = BookVoices.activeModels(models, packOn)
         BookToggle("Русский пак Shtorm · 206 голосов", packOn) { on ->
             if (!saving) scope.launch {
                 saving = true; voicePreview.stop()
@@ -652,9 +653,12 @@ class BooksActivity : ComponentActivity() {
             "Голоса разных моделей можно назначать автору и персонажам.", style = MaterialTheme.typography.bodySmall)
         for ((model, title) in BookVoiceRef.models) {
             val ready = remember(model, revision) { BookVoiceCatalog.ready(this, model) }
+            val requiredByPack = packOn && model == AssetManager.POCKET_MODEL
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Column(Modifier.weight(1f)) {
                     Text(title)
+                    if (requiredByPack && ready) Text("Включено русским паком Shtorm. Чтобы отключить модель, сначала выключите пакет выше.",
+                        style = MaterialTheme.typography.bodySmall)
                     Text(if (ready) "${AssetManager.russianVoices(com.brahmadeo.supertonic.tts.utils.ModelContext(this@BooksActivity, model)).size} голосов" else "Модель не скачана",
                         style = MaterialTheme.typography.bodySmall)
                 }
@@ -668,7 +672,7 @@ class BooksActivity : ComponentActivity() {
                         finally { saving = false }
                     }
                 }) { Text("Скачать") }
-                Switch(checked = model in models, enabled = ready && !saving && !(packOn && model == AssetManager.POCKET_MODEL) && (model !in models || models.size > 1), onCheckedChange = { on ->
+                Switch(checked = ready && model in activeModels, enabled = ready && !saving && !requiredByPack && (model !in models || models.size > 1), onCheckedChange = { on ->
                     saving = true; voicePreview.stop()
                     scope.launch {
                         try { withContext(Dispatchers.IO) {
@@ -711,7 +715,7 @@ class BooksActivity : ComponentActivity() {
                 }
             }
         }
-        Text(BookVoiceRef.memoryCaption(models, com.brahmadeo.supertonic.tts.kokoro.KokoroDownload.fullEnabled(this)), style = MaterialTheme.typography.bodySmall)
+        Text(BookVoiceRef.memoryCaption(activeModels, com.brahmadeo.supertonic.tts.kokoro.KokoroDownload.fullEnabled(this)), style = MaterialTheme.typography.bodySmall)
         Button(enabled = !saving && voices.isNotEmpty(), onClick = {
             saving = true; voicePreview.stop()
             scope.launch {
