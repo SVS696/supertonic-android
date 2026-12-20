@@ -14,7 +14,7 @@ private typealias RoleRequest = (String, List<String>, String) -> List<List<Voic
 
 /** Background preparation of text already submitted by any Android TTS client. */
 object LlmPreparation {
-    data class Result(val text: String, val provider: String, val elapsedMs: Long, val fallback: Boolean, val reason: String? = null, val voicePlan: List<VoiceRoleText> = emptyList(), val rolesReady: Boolean = false, val roleProvider: String? = null)
+    data class Result(val text: String, val provider: String, val elapsedMs: Long, val fallback: Boolean, val reason: String? = null, val voicePlan: List<VoiceRoleText> = emptyList(), val rolesReady: Boolean = false, val roleProvider: String? = null, val preparedBook: Long? = null)
     private data class Entry(val id: Long, val caller: Any, val text: String, val input: String, val epoch: Long,
         val book: com.brahmadeo.supertonic.tts.books.BookMatcher.Position? = null,
         val future: CompletableFuture<Result> = CompletableFuture(), var processing: Boolean = false, var claimed: Boolean = false, @Volatile var cancelled: Boolean = false, @Volatile var textReady: Result? = null)
@@ -320,7 +320,7 @@ object LlmPreparation {
         com.brahmadeo.supertonic.tts.utils.DiagLog.i("LlmPreparation",
             "Готовый текст книги: LLM не нужна chars=${text.length} book=${start.book} roles=${plan?.joinToString { it.role.name }}")
         val result = Result(spoken, "книга", SystemClock.elapsedRealtime() - started, false, "Готовый текст книги",
-            voicePlan = plan.orEmpty(), rolesReady = plan != null, roleProvider = if (plan != null) "book" else null)
+            voicePlan = plan.orEmpty(), rolesReady = plan != null, roleProvider = if (plan != null) "book" else null, preparedBook = start.book)
         // Если фрагмент уже стоит в очереди (её успели поставить до того, как книга была узнана), закрываем его
         // здесь же: иначе рабочий поток отправит тот же текст в облако и заплатит за это временем.
         synchronized(lock) {

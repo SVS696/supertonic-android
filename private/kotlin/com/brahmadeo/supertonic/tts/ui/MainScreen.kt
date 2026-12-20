@@ -116,11 +116,11 @@ fun MainScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { 
-                    Text(
-                        stringResource(AppR.string.app_name),
-                        style = MaterialTheme.typography.headlineMedium
-                    ) 
+                title = {
+                    Column {
+                        Text(stringResource(AppR.string.app_name), style = MaterialTheme.typography.headlineMedium)
+                        AudioReserveLabel()
+                    }
                 },
                 actions = {
                     IconButton(onClick = onHistoryClick) {

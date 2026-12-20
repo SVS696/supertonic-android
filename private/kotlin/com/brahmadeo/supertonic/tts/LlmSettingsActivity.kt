@@ -697,7 +697,7 @@ class LlmSettingsActivity : ComponentActivity() {
                             Slider(value = noiseScale, valueRange = 0.4f..1f, steps = 11,
                                 onValueChange = { noiseScale = (Math.round(it * 20) / 20f).coerceIn(0.4f, 1f) },
                                 onValueChangeFinished = { pausePrefs.edit().putFloat(com.brahmadeo.supertonic.tts.tera.TeraEngine.NOISE_SCALE, noiseScale).apply() })
-                            Text("Разброс начального шума синтеза. 1.0 — как задумано моделью. Меньше — ровнее: реже пропускает и повторяет слова, но интонация площе (в форке TeraTTS по умолчанию 0.67). Сравните на слух. Нагрузку не меняет.",style=MaterialTheme.typography.bodySmall)
+                            Text("Разброс начального шума синтеза. 1.0 — как задумано моделью. Меньше — ровнее: реже пропускает и повторяет слова, но интонация площе. Сравните на слух. Нагрузку не меняет.",style=MaterialTheme.typography.bodySmall)
                             var lowerNames by remember { mutableStateOf(pausePrefs.getBoolean(com.brahmadeo.supertonic.tts.tera.TeraEngine.LOWER_NAMES, true)) }
                             Toggle("Имена внутри предложения — строчными", lowerNames) {
                                 lowerNames = it
@@ -830,23 +830,44 @@ class LlmSettingsActivity : ComponentActivity() {
                             Toggle("Готовить текст читалки заранее", readerAhead) {
                                 readerAhead = it; pausePrefs.edit().putBoolean("reader_early_prepare",it).apply()
                             }
+                            com.brahmadeo.supertonic.tts.ui.AudioReserveLabel(always = true)
+                            Text("Суммарная длительность готовых фрагментов в кэше. Запас не учитывает текст без звука и уже выданные читалке фразы.",
+                                style = MaterialTheme.typography.bodySmall)
+                            if (readerAhead) {
+                                var bookAhead by remember { mutableStateOf(pausePrefs.getBoolean("book_audio_ahead", true)) }
+                                var seconds by remember { mutableIntStateOf(if (pausePrefs.getInt("book_audio_seconds", 30) == 60) 60 else 30) }
+                                Toggle("Готовить звук по тексту книги", bookAhead) {
+                                    bookAhead = it
+                                    pausePrefs.edit().putBoolean("book_audio_ahead", it).apply()
+                                    com.brahmadeo.supertonic.tts.llm.BookAudioAhead.clear()
+                                }
+                                if (bookAhead) {
+                                    Choice("Запас по тексту книги", "$seconds с", listOf("30 с", "60 с")) {
+                                        seconds = it.substringBefore(' ').toInt()
+                                        pausePrefs.edit().putInt("book_audio_seconds", seconds).apply()
+                                        com.brahmadeo.supertonic.tts.llm.BookAudioAhead.clear()
+                                    }
+                                    Text("Если Skaz нашёл место в импортированной книге, он готовит следующие фразы, не дожидаясь читалки. Для этого нужен текст «Умной книги». Новых запросов к LLM нет.",
+                                        style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
                             Choice("Кэш готового аудио в RAM", "$pcmCacheMb МБ", listOf("64 МБ","128 МБ","256 МБ","512 МБ","1024 МБ")) {
                                 pcmCacheMb=it.substringBefore(' ').toInt();pausePrefs.edit().putInt("reader_pcm_cache_mb",pcmCacheMb).apply()
                             }
-                            Choice("Запас готового звука вперёд", "$aheadMinutes мин", listOf("2 мин","5 мин","10 мин","20 мин","60 мин")) {
+                            Choice("Предел запаса в очереди читалки", "$aheadMinutes мин", listOf("2 мин","5 мин","10 мин","20 мин","60 мин")) {
                                 aheadMinutes=it.substringBefore(' ').toInt();pausePrefs.edit().putInt(SupertonicTTS.AHEAD_MINUTES_KEY,aheadMinutes).apply()
                             }
-                            Text("Сколько звука заранее синтезировать сверх текущего места. Меньше — экономнее: при остановке или переходе по книге заготовленное не пропадает зря. 5 минут с запасом скрывают задержки LLM и синтеза.", style = MaterialTheme.typography.bodySmall)
+                            Text("Общий предел для упреждения. Фактический запас зависит от скорости синтеза, доступной памяти и того, сколько текста известно заранее.", style = MaterialTheme.typography.bodySmall)
                             val effectiveCacheMb = com.brahmadeo.supertonic.tts.utils.SpeechCacheBudget.limit(pcmCacheMb,Runtime.getRuntime().maxMemory())/(1024*1024)
                             if (effectiveCacheMb < pcmCacheMb) Text("На этом устройстве кэш ограничен до $effectiveCacheMb МБ, чтобы оставить память для синтеза и воспроизведения.", style = MaterialTheme.typography.bodySmall)
-                            Text("Подготавливаются только фрагменты, уже поставленные читалкой в очередь. Пауза считается минимальной: тишина модели засчитывается.", style = MaterialTheme.typography.bodySmall)
+                            Text("Пауза считается минимальной: тишина модели засчитывается.", style = MaterialTheme.typography.bodySmall)
                         }
                         Choice("Подготовка текста вперёд в приложении", "${config.aheadChars} символов",
                             listOf("4000 символов", "8000 символов", "16000 символов", "32000 символов", "48000 символов")) {
                             config = config.copy(aheadChars = it.substringBefore(' ').toInt()); save()
                         }
                         Text("Подготовленный текст хранится в кэше RAM: до 8 млн символов вместе с исходным контекстом (около 16 МБ текста). Повторное чтение того же блока не требует LLM. Кэш очищается при изменении настроек и закрытии процесса.")
-                        Text("Движущийся буфер заранее обрабатывает следующие части загруженного текста и пополняется во время чтения. Для сторонней читалки доступны только уже переданные ею фрагменты.", style = MaterialTheme.typography.bodySmall)
+                        Text("Движущийся буфер заранее обрабатывает следующие части загруженного текста и пополняется во время чтения. Если место в книге не определено, Skaz готовит только переданные читалкой фрагменты.", style = MaterialTheme.typography.bodySmall)
                         Button(onClick = {
                             com.brahmadeo.supertonic.tts.utils.SpeechPreparationCache.clear()
                             message = "Кэш текста и аудио очищен. Уже переданный Android звук может доиграть; следующие фрагменты будут подготовлены заново."

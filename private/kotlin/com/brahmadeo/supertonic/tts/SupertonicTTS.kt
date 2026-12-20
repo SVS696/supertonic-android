@@ -67,7 +67,14 @@ object SupertonicTTS {
         kokoroEngine?.let { if(it.fullPrecision==full && it.threads==com.brahmadeo.supertonic.tts.utils.EngineThreads.selected(context) && it.npuRequested==npu) return it;it.close();kokoroEngine=null }
         return com.brahmadeo.supertonic.tts.kokoro.KokoroEngine(context,full).also { kokoroEngine=it }
     }
-    @Synchronized private fun maybePocketEngine(context: Context): com.brahmadeo.supertonic.tts.pocket.PocketEngine {
+    // Never enter the global engine monitor while holding pocketLock. Disposal locks main → pocket.
+    private val pocketLock = Any()
+    private fun closePocket() = synchronized(pocketLock) {
+        pocketEngine?.close()
+        pocketEngine = null
+    }
+
+    private fun maybePocketEngine(context: Context): com.brahmadeo.supertonic.tts.pocket.PocketEngine {
         val threads = com.brahmadeo.supertonic.tts.utils.EngineThreads.selected(context)
         val slow = com.brahmadeo.supertonic.tts.pocket.PocketDownload.slowEnabled(context)
         val temperature = com.brahmadeo.supertonic.tts.pocket.PocketEngine.temperature(context)
@@ -88,6 +95,8 @@ object SupertonicTTS {
         return if (model == AssetManager.getModelType(ctx)) ctx else com.brahmadeo.supertonic.tts.utils.ModelContext(ctx, model)
     }
     fun clearAudioCache() { audioCache.clear() }
+    fun clearAheadCache() { audioCache.clearAhead(); synchronized(aheadRoom) { aheadRoom.notifyAll() } }
+    fun aheadMillis(): Long = audioCache.readyMs(getAudioSampleRate())
     private fun cacheLimitBytes(): Long =
         com.brahmadeo.supertonic.tts.utils.SpeechCacheBudget.limit(
             appContext?.getSharedPreferences("SupertonicPrefs",0)?.getInt("reader_pcm_cache_mb",256) ?: 256, Runtime.getRuntime().maxMemory())
@@ -318,12 +327,25 @@ object SupertonicTTS {
 
     // Called from JNI
     fun isCancelled(): Boolean {
-        return isCancelled
+        return isCancelled || lanes.shouldStop()
     }
 
     private val sessionIdCounter = java.util.concurrent.atomic.AtomicLong()
-    // Requests the listener is waiting for right now; reader look-ahead yields the model to them.
-    private val foregroundWaiting = java.util.concurrent.atomic.AtomicInteger()
+    private val lanes = SynthesisLanes()
+    fun foregroundBusy(): Boolean = lanes.foregroundBusy()
+
+    /** Called on a synchronous ahead worker. obsolete must be a non-blocking epoch check. */
+    fun <T> whilePreparing(obsolete: () -> Boolean, work: () -> T): T = lanes.whilePreparing(obsolete, work)
+
+    private fun allowOverlap(ctx: Context?): Boolean {
+        val manager = ctx?.getSystemService(android.app.ActivityManager::class.java) ?: return false
+        val rt = Runtime.getRuntime()
+        if (manager.isLowRamDevice || rt.availableProcessors() < 6) return false
+        val info = android.app.ActivityManager.MemoryInfo()
+        manager.getMemoryInfo(info)
+        return SynthesisLanes.allowOverlap(rt.availableProcessors(), rt.maxMemory() - rt.totalMemory() + rt.freeMemory(),
+            info.availMem, info.threshold, info.lowMemory)
+    }
 
     /** Minimum audible pause at the end of a Kokoro/Shtorm chunk that ends a sentence, on every
      * reading path (Moon, built-in player, look-ahead, multi-voice parts), controlled by the
@@ -406,32 +428,43 @@ object SupertonicTTS {
         val expressive = appContext?.let { com.brahmadeo.supertonic.tts.llm.VoiceEffects.expressiveness(it) } ?: 1f
         val speed = plainSpeed * com.brahmadeo.supertonic.tts.llm.VoiceEffects.speedOf(delivery, expressive)
         val gain = plainGain * com.brahmadeo.supertonic.tts.llm.VoiceEffects.gainOf(delivery, expressive)
-        // Resolve the scene once per request, before the model lock. Fast lookup and insertion share this full key.
+        // Freeze the selected model for both admission and synthesis. A preference change while queued
+        // must never route a new native engine through another engine's lock.
+        val route = routeContext(stylePath)?.let { com.brahmadeo.supertonic.tts.utils.ModelContext(it, AssetManager.getModelType(it)) }
         val room = if (delivery == com.brahmadeo.supertonic.tts.llm.VoiceEffects.Delivery.THOUGHT) com.brahmadeo.supertonic.tts.llm.VoiceEffects.THOUGHT_ROOM
-            else routeContext(stylePath)?.let { com.brahmadeo.supertonic.tts.ambience.VoiceRoom.forText(it, text, dialogue.get() == true) }
+            else route?.let { com.brahmadeo.supertonic.tts.ambience.VoiceRoom.forText(it, text, dialogue.get() == true) }
         // The headphone scene places the voice in this piece's space (street, room, hall…): the renderer reads it on
         // this thread. Only foreground pieces move the scene continuity.
-        routeContext(stylePath)?.let { com.brahmadeo.supertonic.tts.llm.VoiceEffects.setSpace(
+        route?.let { com.brahmadeo.supertonic.tts.llm.VoiceEffects.setSpace(
             com.brahmadeo.supertonic.tts.ambience.VoiceRoom.spaceOf(it, text, preparationGeneration == null), preparationGeneration == null) }
-        val cacheKey=routeContext(stylePath)?.let { audioKey(it,text,lang,stylePath,speed,steps,gain,skipDictionary) + "\u0000output=" + getAudioSampleRate() + "\u0000room=" + (room?.let { r -> r.name + ":" + com.brahmadeo.supertonic.tts.ambience.VoiceRoom.strength(it) } ?: "") }
+        // A calibration phrase or a warm-up syllable isn't playable book audio. Never reserve or
+        // consume an ahead slot for these background requests.
+        val cacheKey = route?.takeIf { preparationGeneration == null || aheadOwner != null }?.let { audioKey(it,text,lang,stylePath,speed,steps,gain,skipDictionary) + "\u0000output=" + getAudioSampleRate() + "\u0000room=" + (room?.let { r -> r.name + ":" + com.brahmadeo.supertonic.tts.ambience.VoiceRoom.strength(it) } ?: "") }
         if(cacheKey!=null) audioCache.get(cacheKey,consumeAhead=preparationGeneration==null,aheadOwner=aheadOwner)?.let { return deliverCached(text,it,listener) }
         val foreground=preparationGeneration==null
-        // The monitor is unfair: a look-ahead loop could re-take it between its own sentences.
-        if(foreground) foregroundWaiting.incrementAndGet()
-        else while(foregroundWaiting.get()>0 && !isCancelled()) Thread.sleep(5)
-        var counted=foreground
-        val waiting=android.os.SystemClock.elapsedRealtime()
-        try {
-            return synchronized(this) {
-                if(counted) { foregroundWaiting.decrementAndGet(); counted=false }
-                // Settings may have changed while waiting: do not synthesize new settings under an old key/room.
-                if (generation != com.brahmadeo.supertonic.tts.utils.SpeechPreparationCache.generation)
-                    return@synchronized generateAudioOne(text,lang,stylePath,plainSpeed,bufferDuration,steps,plainGain,listener,preparationGeneration,skipDictionary,aheadOwner)
-                val elapsed=android.os.SystemClock.elapsedRealtime()-waiting
-                if(elapsed>100) Log.i("ReaderAhead","Uncached model lock wait=${elapsed}ms chars=${text.length} foreground=$foreground")
-                generateAudioLocked(text,lang,stylePath,speed,bufferDuration,steps,gain,listener,preparationGeneration,skipDictionary,aheadOwner,room,cacheKey)
+        val lane = when {
+            route != null && AssetManager.isPocket(route) -> SynthesisLanes.Lane.POCKET
+            route != null && AssetManager.isTera(route) -> SynthesisLanes.Lane.TERA
+            else -> SynthesisLanes.Lane.EXCLUSIVE
+        }
+        val lock = if (lane == SynthesisLanes.Lane.POCKET) pocketLock else this
+        val waiting = android.os.SystemClock.elapsedRealtime()
+        var retry = false
+        val result = lanes.run(lane, cacheKey, foreground, allowOverlap(route), { isCancelled() }) {
+            synchronized(lock) {
+                if (isCancelled()) return@synchronized null
+                if (generation != com.brahmadeo.supertonic.tts.utils.SpeechPreparationCache.generation) {
+                    retry = foreground
+                    return@synchronized null
+                }
+                val elapsed = android.os.SystemClock.elapsedRealtime() - waiting
+                if (elapsed > 100) Log.i("ReaderAhead","Uncached model lock wait=${elapsed}ms chars=${text.length} foreground=$foreground lane=$lane")
+                generateAudioLocked(text,lang,stylePath,speed,bufferDuration,steps,gain,listener,preparationGeneration,skipDictionary,aheadOwner,room,cacheKey,route)
             }
-        } finally { if(counted) foregroundWaiting.decrementAndGet() }
+        }
+        // Re-evaluate only after releasing the old lane.
+        if (retry && !isCancelled()) return generateAudioOne(text,lang,stylePath,plainSpeed,bufferDuration,steps,plainGain,listener,preparationGeneration,skipDictionary,aheadOwner)
+        return result
     }
 
     private fun deliverCached(text: String, hit: com.brahmadeo.supertonic.tts.utils.SpeechAudioCache.Hit, listener: ProgressListener?): ByteArray? {
@@ -447,15 +480,15 @@ object SupertonicTTS {
     }
 
     /** Called only under the model monitor; cached delivery never enters it. */
-    private fun generateAudioLocked(text: String, lang: String, stylePath: String, speed: Float, bufferDuration: Float, steps: Int, gain: Float, listener: ProgressListener?, preparationGeneration: Long?, skipDictionary: Boolean, aheadOwner: String?, room: com.brahmadeo.supertonic.tts.ambience.VoiceRoom.Room?, cacheKey: String?): ByteArray? {
+    private fun generateAudioLocked(text: String, lang: String, stylePath: String, speed: Float, bufferDuration: Float, steps: Int, gain: Float, listener: ProgressListener?, preparationGeneration: Long?, skipDictionary: Boolean, aheadOwner: String?, room: com.brahmadeo.supertonic.tts.ambience.VoiceRoom.Room?, cacheKey: String?, context: Context?): ByteArray? {
         if(preparationGeneration != null && preparationGeneration != com.brahmadeo.supertonic.tts.utils.SpeechPreparationCache.generation) return null
         if(cacheKey!=null) audioCache.get(cacheKey,consumeAhead=preparationGeneration==null,aheadOwner=aheadOwner)?.let { return deliverCached(text,it,listener) }
         val sid = sessionIdCounter.incrementAndGet()
-        currentSession.set(SessionContext(sid, listener))
-
+        // Russian engines receive their listener explicitly, only the JNI path uses currentSession.
+        val russianRoute = context != null && AssetManager.isRussianModel(context)
+        if (!russianRoute) currentSession.set(SessionContext(sid, listener))
         try {
-            val context = routeContext(stylePath)
-            if (context != null && AssetManager.isRussianModel(context)) {
+            if (context != null && russianRoute) {
                 val sourceRate = when { AssetManager.isSilero(context) -> 48000; AssetManager.isTera(context) -> 44100; else -> 24000 }
                 val targetRate = getAudioSampleRate()
                 val converter = if (sourceRate != targetRate) com.brahmadeo.supertonic.tts.utils.StreamingPcmResampler(sourceRate, targetRate) else null
@@ -534,6 +567,7 @@ object SupertonicTTS {
                     converted.toByteArray()
                 }
                 com.brahmadeo.supertonic.tts.utils.DiagLog.i("BookModels", "Synthesis model=${AssetManager.getModelType(context)} rate=$sourceRate->$targetRate bytes=${result.size}")
+                if (preparationGeneration != null && preparationGeneration != com.brahmadeo.supertonic.tts.utils.SpeechPreparationCache.generation) return null
                 return result.takeIf { it.isNotEmpty() && !isCancelled() }?.also { if(cacheKey != null) cacheAudio(cacheKey,it,preparationGeneration != null,aheadOwner) }
             }
             // Route to the hybrid Kotlin engine if the active preset is the
@@ -566,9 +600,9 @@ object SupertonicTTS {
             Log.e("SupertonicTTS", "Native synthesis exception: ${e.message}")
             return null
         } finally {
-            currentSession.set(null)
+            if (!russianRoute) currentSession.set(null)
             touchAudio()
-            scheduleTeraIdle()
+            if (context != null && AssetManager.isTera(context)) scheduleTeraIdle()
         }
     }
 
@@ -650,8 +684,7 @@ object SupertonicTTS {
         teraIdleTask?.cancel(false); teraIdleTask = null
         com.brahmadeo.supertonic.tts.llm.ReaderAudioAhead.cancel()
         com.brahmadeo.supertonic.tts.foreign.ForeignTts.reset()
-        pocketEngine?.close()
-        pocketEngine=null
+        closePocket()
         kokoroEngine?.close()
         kokoroEngine=null
         sileroEngines.values.forEach { it.close() }; sileroEngines.clear()
@@ -677,7 +710,7 @@ object SupertonicTTS {
     fun releaseInactive() {
         val ctx = appContext ?: return
         if (!AssetManager.isKokoro(ctx)) { kokoroEngine?.close(); kokoroEngine = null }
-        if (!AssetManager.isPocket(ctx)) { pocketEngine?.close(); pocketEngine = null }
+        if (!AssetManager.isPocket(ctx)) closePocket()
         sileroEngines.entries.removeAll { (model, engine) -> if (model != AssetManager.getModelType(ctx)) { engine.close(); true } else false }
         if (!AssetManager.isTera(ctx)) {
             teraIdleTask?.cancel(false); teraIdleTask = null
@@ -692,7 +725,7 @@ object SupertonicTTS {
         // The main model's engine always stays: it reads everything outside the book.
         val models = selected + listOfNotNull(appContext?.let { AssetManager.getModelType(it) })
         if (AssetManager.KOKORO_MODEL !in models) { kokoroEngine?.close(); kokoroEngine = null }
-        if (AssetManager.POCKET_MODEL !in models) { pocketEngine?.close(); pocketEngine = null }
+        if (AssetManager.POCKET_MODEL !in models) closePocket()
         if (AssetManager.TERA_MODEL !in models) { teraIdleTask?.cancel(false); teraIdleTask = null; teraEngine?.close(); teraEngine = null; prewarmed = false }
         sileroEngines.entries.removeAll { (model, engine) -> if (model !in models) { engine.close(); true } else false }
     }

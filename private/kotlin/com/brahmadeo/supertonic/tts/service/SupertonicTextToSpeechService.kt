@@ -396,6 +396,11 @@ class SupertonicTextToSpeechService : TextToSpeechService() {
         }
 
         val steps = prefs.getInt("diffusion_steps", 5)
+        if (!voicePreview && !foreign && !readerQueue && requestedLang == "ru" &&
+            request.callerUid != com.brahmadeo.supertonic.tts.llm.KoreaderAhead.readerUid) {
+            com.brahmadeo.supertonic.tts.llm.BookAudioAhead.advance(this, bookPrepared?.preparedBook, incomingText,
+                voiceFile, effectiveSpeed, steps, com.brahmadeo.supertonic.tts.foreign.MultilingualVoice.single(requestedVoice))
+        }
 
         if (!AssetManager.isRussianModel(this) && AssetManager.getModelType(this) != "android_optimized_int8" && SupertonicTTS.getSoC() == -1) {
             val modelPath = File(filesDir, "${AssetManager.MODEL_VERSION}/onnx").absolutePath
@@ -414,6 +419,17 @@ class SupertonicTextToSpeechService : TextToSpeechService() {
         // «Мягкие стыки голосов»: хвост куска плавно затухает, следующий голос плавно вступает после короткой паузы.
         val softJoin = if (com.brahmadeo.supertonic.tts.utils.SoftJoin.enabled(prefs) && !voicePreview)
             com.brahmadeo.supertonic.tts.utils.SoftJoin(SupertonicTTS.getAudioSampleRate()) else null
+        // Compare stream levels before and after the spatial mixer, without recording speech.
+        fun peak(pcm: ByteArray, previous: Int): Int {
+            var level = previous
+            for (i in 0 until pcm.size - 1 step 2) {
+                val sample = (pcm[i].toInt() and 255) or (pcm[i + 1].toInt() shl 8)
+                level = maxOf(level, kotlin.math.abs(sample))
+            }
+            return level
+        }
+        var monoPeak = 0
+        var outputPeak = 0
         lateinit var emitMono: (ByteArray) -> Unit
         val streamingListener = object : SupertonicTTS.ProgressListener {
             override fun onProgress(sessionId: Long, current: Int, total: Int) {}
@@ -424,6 +440,7 @@ class SupertonicTextToSpeechService : TextToSpeechService() {
             }
         }
         emitMono = { data ->
+            monoPeak = peak(data, monoPeak)
             run {
                 // Block on send instead of busy-waiting. See PlaybackService
                 // for the same pattern + rationale (no CPU burn vs the old
@@ -516,7 +533,7 @@ class SupertonicTextToSpeechService : TextToSpeechService() {
                 }
             }
             // Android requires audioAvailable on this synthesis thread.
-            for (item in ttsChannel) {
+            playback@ for (item in ttsChannel) {
                 if (stopped()) { success = false; ttsChannel.cancel(); break }
                 if (item is Feed.Mark) {
                     // Точный диапазон текста для подсветки: кадр, с которого он звучит.
@@ -526,6 +543,7 @@ class SupertonicTextToSpeechService : TextToSpeechService() {
                     continue
                 }
                 val data = (item as Feed.Audio).data
+                outputPeak = peak(data, outputPeak)
                 deliveredBytes += data.size
                 if (!firstAudioLogged) {
                     firstAudioAt = android.os.SystemClock.elapsedRealtime()
@@ -540,7 +558,7 @@ class SupertonicTextToSpeechService : TextToSpeechService() {
                         success = false
                         if (voicePreview) previewStopped = true else SupertonicTTS.setCancelled(true)
                         ttsChannel.cancel()
-                        break
+                        break@playback
                     }
                     offset += length
                 }
@@ -557,6 +575,7 @@ class SupertonicTextToSpeechService : TextToSpeechService() {
             Log.i("SupertonicTTS", "Nothing to say in chars=${rawText.length}; answered with 100 ms of silence")
         }
         Log.i("SupertonicTTS", "TTS request finished after ${android.os.SystemClock.elapsedRealtime() - requestStarted}ms, success=$success failedSentences=$failedSentences")
+        Log.i("ReaderAhead", "TTS firstMs=${if (firstAudioLogged) firstAudioAt - requestStarted else -1} monoPeak=$monoPeak outputPeak=$outputPeak bytes=$deliveredBytes reserveMs=${SupertonicTTS.aheadMillis()}")
         if (success) callback.done() else callback.error()
         if (foreignMessage) {
             foreignEnded = true

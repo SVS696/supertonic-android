@@ -10,9 +10,11 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.atomic.AtomicLong
 
-/** Pre-synthesize only requests really queued by a reader. Never acknowledge playback early. */
+/** Prepare real requests and PCM-only book predictions. Only a reader request can consume text. */
 object ReaderAudioAhead {
     private val epoch = AtomicLong()
+    private val mainLane = AheadDispatch("SkazAhead-Tera")
+    private val pocketLane = AheadDispatch("SkazAhead-Shtorm")
     // All Russian engines use the same rolling window; never silently discard queued work.
     private val worker=ThreadPoolExecutor(1,1,30,TimeUnit.SECONDS,ArrayBlockingQueue(256),
         { Thread(it,"ReaderAudioAhead").apply { isDaemon=true } },ThreadPoolExecutor.AbortPolicy())
@@ -32,6 +34,9 @@ object ReaderAudioAhead {
     @Synchronized private fun isCurrent(owner: String, snapshot: Snapshot) = snapshots[owner] === snapshot
     @Synchronized fun cancel() {
         epoch.incrementAndGet(); preparedTexts.clear(); delivered.clear(); snapshots.clear()
+        mainLane.clear(); pocketLane.clear()
+        BookAudioAhead.clear()
+        SupertonicTTS.clearAheadCache()
         val waiting=ArrayList<Runnable>();worker.queue.drainTo(waiting)
         waiting.forEach { (it as? AheadTask)?.release() }
     }
@@ -41,6 +46,7 @@ object ReaderAudioAhead {
         val prepared = latest?.let { PreparedSpeechText(it.text, !it.fallback, it.voicePlan) } ?: queued
         if (latest == null && queued != null) LlmPreparation.consumed(text)
         val owner = SpeechTextTrace.fingerprint(text)
+        BookAudioAhead.consumed(text)
         snapshots.remove(owner)
         delivered.add(owner)
         while (delivered.size > 1024) delivered.remove(delivered.first())
@@ -63,29 +69,76 @@ object ReaderAudioAhead {
     }
     private fun synthesizeAhead(context: Context, snapshot: Snapshot, prepared: PreparedSpeechText) {
         val owner = SpeechTextTrace.fingerprint(snapshot.text)
-        fun obsolete() = isDelivered(owner) || !isCurrent(owner, snapshot) || snapshot.generation != epoch.get() ||
-            snapshot.cacheGeneration != com.brahmadeo.supertonic.tts.utils.SpeechPreparationCache.generation ||
-            snapshot.model != AssetManager.getModelType(context) || SupertonicTTS.isCancelled()
+        fun expired() = snapshot.generation != epoch.get() ||
+            snapshot.cacheGeneration != com.brahmadeo.supertonic.tts.utils.SpeechPreparationCache.generation
+        fun valid() = !isDelivered(owner) && isCurrent(owner, snapshot) && snapshot.model == AssetManager.getModelType(context)
+        schedule(context, prepared, snapshot.voice, snapshot.rate, snapshot.steps, snapshot.singleVoice,
+            owner, snapshot.cacheGeneration, null, ::expired, ::valid, {})
+    }
+
+    /** No handoff of predicted text. PCM can only be used through the normal full-key cache lookup. */
+    internal fun predict(context: Context, prepared: PreparedSpeechText, voice: String, rate: Float, steps: Int,
+                         single: Boolean, owner: String, targetMs: Long, expired: () -> Boolean,
+                         valid: () -> Boolean, retry: () -> Unit) {
+        schedule(context, prepared, voice, rate, steps, single, owner,
+            com.brahmadeo.supertonic.tts.utils.SpeechPreparationCache.generation, targetMs, expired, valid, retry)
+    }
+
+    private fun schedule(context: Context, prepared: PreparedSpeechText, voice: String, rate: Float,
+                         steps: Int, single: Boolean, owner: String, revision: Long, targetMs: Long?,
+                         expired: () -> Boolean, valid: () -> Boolean, retry: () -> Unit) {
+        val predicted = targetMs != null
+        fun stale() = expired() || !valid() || SupertonicTTS.isCancelled()
         try {
+            if (stale()) return
             val normalizer = TextNormalizer()
-            val style = AssetManager.voiceFile(context, snapshot.voice).path
-            val parts = if (snapshot.singleVoice) listOf(MultiVoiceSettings.Route(prepared.text, style, false)) else MultiVoiceSettings.routes(context, prepared.text, prepared.voicePlan, style)
-            sentenceLoop@ for ((part, style, line, delivery, pan) in parts) for (sentence in normalizer.splitIntoSentences(part, "ru", preservePunctuation = true)) {
-                if (obsolete()) break@sentenceLoop
-                val waitFrom = android.os.SystemClock.elapsedRealtime()
-                while (!SupertonicTTS.aheadCacheHasRoom()) {
-                    // Nothing played for 5 min (the reader closed or paused): stop instead of waking every second.
-                    if (obsolete() || android.os.SystemClock.elapsedRealtime() - waitFrom > 300_000) return
-                    SupertonicTTS.awaitAheadRoom()
+            val style = AssetManager.voiceFile(context, voice).absolutePath
+            val parts = if (single) listOf(MultiVoiceSettings.Route(prepared.text, style, false))
+                else MultiVoiceSettings.routes(context, prepared.text, prepared.voicePlan, style)
+            for (route in parts) {
+                val model = com.brahmadeo.supertonic.tts.books.BookVoiceCatalog.modelForFile(context, route.style)
+                    ?: AssetManager.getModelType(context)
+                val lane = if (model == AssetManager.POCKET_MODEL) pocketLane else mainLane
+                for (sentence in normalizer.splitIntoSentences(route.text, "ru", preservePunctuation = true)) {
+                    if (stale()) return
+                    if (sentence.none { it.isLetterOrDigit() }) continue
+                    val normalized = normalizer.normalize(sentence, "ru", skipStress = prepared.llmProcessed)
+                    val added = lane.offer(predicted) {
+                        try {
+                            if (stale()) return@offer
+                            if (targetMs != null && (SupertonicTTS.aheadMillis() >= targetMs || !SupertonicTTS.aheadCacheHasRoom())) {
+                                retry()
+                                return@offer
+                            }
+                            val from = android.os.SystemClock.elapsedRealtime()
+                            while (!SupertonicTTS.aheadCacheHasRoom()) {
+                                if (stale() || android.os.SystemClock.elapsedRealtime() - from > 300_000) return@offer
+                                SupertonicTTS.awaitAheadRoom()
+                            }
+                            if (stale()) return@offer
+                            val pcm = SupertonicTTS.whilePreparing(expired) {
+                                VoiceEffects.with(route.delivery, route.pan, route.stage) {
+                                    SupertonicTTS.asDialogue(route.dialogue) {
+                                        SupertonicTTS.generateAudio(normalized, "ru", route.style, rate, 0f, steps, 2.5f,
+                                            preparationGeneration = revision, skipDictionary = prepared.llmProcessed, aheadOwner = owner)
+                                    }
+                                }
+                            }
+                            if (pcm == null && !expired()) retry()
+                        } catch (e: Exception) {
+                            if (!expired()) retry()
+                            android.util.Log.w("ReaderAhead","Audio skipped: ${e.javaClass.simpleName}")
+                        } finally {
+                            if (expired() || !valid()) SupertonicTTS.releaseAheadCache(owner)
+                        }
+                    }
+                    if (!added) { retry(); return }
                 }
-                val normalized = normalizer.normalize(sentence, "ru", skipStress = prepared.llmProcessed)
-                if (obsolete()) break@sentenceLoop
-                val pcm = VoiceEffects.with(delivery, pan) { SupertonicTTS.asDialogue(line) { SupertonicTTS.generateAudio(normalized, "ru", style, snapshot.rate, 0f, snapshot.steps, 2.5f,
-                    preparationGeneration = snapshot.cacheGeneration, skipDictionary = prepared.llmProcessed, aheadOwner = owner) } }
-                if (isDelivered(owner)) SupertonicTTS.releaseAheadCache(owner)
-                if (pcm != null) com.brahmadeo.supertonic.tts.utils.DiagLog.i("ReaderAhead", "Prepared ahead PCM chars=${normalized.length} bytes=${pcm.size} ${SupertonicTTS.audioCacheStatus()}")
             }
-        } catch (t: Exception) { android.util.Log.w("ReaderAhead", "Role refresh synthesis failed error=${t.javaClass.simpleName}; foreground remains available") }
+        } catch (e: Exception) {
+            retry()
+            android.util.Log.w("ReaderAhead","Preparation skipped: ${e.javaClass.simpleName}")
+        }
     }
     @Synchronized fun submit(ctx: Context, text: String, params: Bundle?) {
         val prefs=ctx.getSharedPreferences("SupertonicPrefs",0)

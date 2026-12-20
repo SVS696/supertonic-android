@@ -4,6 +4,39 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SpeechAudioCacheTest {
+    @Test fun durationTracksOnlyUniqueUnconsumedMonoPcmAtOutputRate() {
+        val cache = SpeechAudioCache()
+        cache.put("played", ByteArray(88_200), 400_000)
+        assertEquals(0L, cache.readyMs(44_100))
+        cache.put("voice", ByteArray(88_200), 400_000, true, "one")
+        cache.get("voice", consumeAhead = false, aheadOwner = "one")
+        assertEquals(1_000L, cache.readyMs(44_100))
+        cache.put("voice", ByteArray(44_100), 400_000, true, "two")
+        cache.releaseAhead("one")
+        assertEquals(500L, cache.readyMs(44_100))
+        cache.get("voice")
+        assertEquals(0L, cache.readyMs(44_100))
+        assertEquals(132_300L, cache.status().retainedBytes)
+    }
+
+    @Test fun seekDropsReservationButCanReusePcmLater() {
+        val cache = SpeechAudioCache()
+        cache.put("a", ByteArray(24_000), 48_000, true, "before")
+        cache.put("b", ByteArray(24_000), 48_000, true)
+        cache.put("rejected", ByteArray(24_000), 48_000, true)
+        assertEquals(1_000L, cache.readyMs(24_000))
+        assertEquals(0L, cache.readyMs(0))
+        cache.clearAhead()
+        assertEquals(0L, cache.readyMs(24_000))
+        assertNotNull(cache.get("a", consumeAhead = false, aheadOwner = "after"))
+        cache.releaseAhead("before")
+        assertEquals(500L, cache.readyMs(24_000))
+        cache.releaseAhead("after")
+        assertEquals(0L, cache.readyMs(24_000))
+        cache.clear()
+        assertEquals(0L, cache.status().retainedBytes)
+    }
+
     @Test fun foregroundFallbackReleasesOnlyItsOwnPrefetchedAudio() {
         val cache=SpeechAudioCache()
         cache.put("one",ByteArray(4),20,true,"request1")
