@@ -27,8 +27,14 @@ internal object PocketText {
             if (vowels.size != 1) w else w.substring(0, vowels[0] + 1) + '\u0301' + w.substring(vowels[0] + 1)
         }
     }
-    fun modelPrompt(chunk: String): String =
-        if (chunk.lastOrNull()?.let { it.isLetterOrDigit() || it == '\u0301' } == true) "$chunk." else chunk
+    fun modelPrompt(chunk: String): String {
+        // После конечной запятой Shtorm может повторить последнее слово короткой реплики.
+        // Меняем только подсказку модели, а не текст для расчёта пауз.
+        if (chunk.firstOrNull() in listOf('—', '–', '-') && chunk.endsWith(',') &&
+            WORD.findAll(chunk).count() in 1..SHORT_WORDS
+        ) return chunk.dropLast(1) + "."
+        return if (chunk.lastOrNull()?.let { it.isLetterOrDigit() || it == '\u0301' } == true) "$chunk." else chunk
+    }
     fun chunks(input: String, limit: Int = 180): List<String> {
         require(limit>=32)
         val chunks=mutableListOf<String>()

@@ -24,4 +24,20 @@ class PocketShortStressTest {
     @Test fun plusMarksBecomeAcuteToo() {
         assertEquals("— Та́к да́шь?", PocketText.prepare("— Так дашь?"))
     }
+
+    @Test fun onlyFinalCommaChangesForShortDialogue() {
+        assertEquals("— Зде́сь.", PocketText.modelPrompt("— Зде́сь,"))
+        assertEquals("— Пло́хо то́лько то́.", PocketText.modelPrompt("— Пло́хо то́лько то́,"))
+        val chunk = PocketText.chunks("— Хв+атит, К+оди,").single()
+        assertEquals("— Хва́тит, Ко́ди,", chunk)
+        assertEquals("— Хва́тит, Ко́ди.", PocketText.modelPrompt(chunk))
+    }
+
+    @Test fun preservesOtherPunctuationAndNarration() {
+        for (text in listOf("", "Здесь,", "— Здесь?", "— Здесь!", "— Здесь…",
+            "— Раз два три четыре пять шесть,", "— Здесь, — сказал он.")) {
+            assertEquals(text, PocketText.modelPrompt(text))
+        }
+        assertEquals("– Раз два три четыре пять.", PocketText.modelPrompt("– Раз два три четыре пять,"))
+    }
 }
