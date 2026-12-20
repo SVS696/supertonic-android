@@ -496,8 +496,7 @@ class MainActivity : ComponentActivity() {
                     val threadModel = AssetManager.getModelType(this@MainActivity)
                     var voicesVersion by remember { mutableIntStateOf(0) }
                     var cpuThreads by remember(threadModel) { mutableStateOf(com.brahmadeo.supertonic.tts.utils.EngineThreads.selected(this@MainActivity, threadModel)) }
-                    Column(Modifier.fillMaxSize()) {
-                        UpdateBanner()
+                    WithUpdateBanner {
                         MainScreen(
                         modelType = threadModel,
                         onTeraVoicesChanged = { setupVoicesMap(viewModel.currentLang.value) },
@@ -682,6 +681,14 @@ class MainActivity : ComponentActivity() {
         // The author's voice may have been changed in the multi-voice settings: it is the main voice too.
         getSharedPreferences("SupertonicPrefs", MODE_PRIVATE).getString("selected_voice", null)?.let { viewModel.selectedVoiceFile.value = it }
         checkResumeState()
+    }
+
+    @androidx.compose.runtime.Composable
+    private fun WithUpdateBanner(content: @androidx.compose.runtime.Composable () -> Unit) {
+        Column(Modifier.fillMaxSize()) {
+            UpdateBanner()
+            content()
+        }
     }
 
     @androidx.compose.runtime.Composable
