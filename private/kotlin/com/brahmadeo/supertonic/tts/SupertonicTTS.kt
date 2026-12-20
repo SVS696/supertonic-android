@@ -432,7 +432,7 @@ object SupertonicTTS {
         // must never route a new native engine through another engine's lock.
         val route = routeContext(stylePath)?.let { com.brahmadeo.supertonic.tts.utils.ModelContext(it, AssetManager.getModelType(it)) }
         val room = if (delivery == com.brahmadeo.supertonic.tts.llm.VoiceEffects.Delivery.THOUGHT) com.brahmadeo.supertonic.tts.llm.VoiceEffects.THOUGHT_ROOM
-            else route?.let { com.brahmadeo.supertonic.tts.ambience.VoiceRoom.forText(it, text, dialogue.get() == true) }
+            else route?.let { com.brahmadeo.supertonic.tts.ambience.VoiceRoom.forText(it, text, dialogue.get() == true, live = preparationGeneration == null) }
         // The headphone scene places the voice in this piece's space (street, room, hall…): the renderer reads it on
         // this thread. Only foreground pieces move the scene continuity.
         route?.let { com.brahmadeo.supertonic.tts.llm.VoiceEffects.setSpace(

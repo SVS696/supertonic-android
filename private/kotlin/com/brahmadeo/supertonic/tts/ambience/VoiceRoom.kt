@@ -45,19 +45,21 @@ object VoiceRoom {
 
     /** The room of [text] in the book being read (its scene's acoustics), the previous one for a piece without a hit,
      * null outdoors, outside scenes or with the switch off. */
-    fun forText(context: Context, text: String, dialogue: Boolean = true): Room? {
+    fun forText(context: Context, text: String, dialogue: Boolean = true, live: Boolean = true): Room? {
         if (!enabled(context)) return null
-        val book = BookMatcher.recognised.value?.book ?: return null.also { continuity.reset() }
+        val book = BookMatcher.recognised.value?.book ?: return null.also { if (live) continuity.reset() }
         val scenes = runCatching { BookLibrary.scenes(context, book) }.getOrNull() ?: return null
         // Консервативно: эхо только у известного места. Неизвестный кусок продолжает предыдущее место не больше
         // трёх раз подряд — если система потеряла место (герой вышел на улицу, а разметки нет), голос звучит сухо.
-        val room = when (val found = scenes.find(text, emptyList())) {
+        // Looking ahead must not move the listener to a later room or consume live misses.
+        val found = scenes.find(text, emptyList())
+        val room = if (!live) (found as? SceneIndex.At)?.let { ROOMS[acoustics(it.location)] } else when (found) {
             is SceneIndex.At -> continuity.at(ROOMS[acoustics(found.location)])
             SceneIndex.Outside -> continuity.outside()
             SceneIndex.Unknown -> continuity.unknown()
         }
         // The verbose trace shows which room the voice gets (logged when it changes).
-        AmbienceScenes.trace(context, "voice room ${room?.name ?: "dry"}${if (dialogue) " (line)" else " (author: dry)"}")
+        if (live) AmbienceScenes.trace(context, "voice room ${room?.name ?: "dry"}${if (dialogue) " (line)" else " (author: dry)"}")
         // The headphone scene (Steam Audio) builds the room itself, with real geometry: no second reverb on top,
         // only the «through the glass» muffling of a car stays (its own cache key).
         if (room != null && com.brahmadeo.supertonic.tts.spatial.HeadphoneScene.roomActive(context))
