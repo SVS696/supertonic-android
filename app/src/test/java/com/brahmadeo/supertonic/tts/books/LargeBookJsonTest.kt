@@ -61,4 +61,18 @@ class LargeBookJsonTest {
             assertTrue(runCatching { LargeBookJson.read(invalid.byteInputStream()) }.isFailure)
         }
     }
+
+    @Test fun chapterNarratorSurvivesStreamingAndShortCueConflictsFallBack() {
+        val cue = BookFingerprint.hex(BookFingerprint.hash(BookFingerprint.letters("Я вздохнула.")))
+        val json = source.replace("""{"id":"s","title":"Глава"}""",
+            """{"id":"s","title":"Глава","cast":0,"narrator":"anna","narrator_cues":["$cue"]},{"id":"b","title":"Интерлюдия","cast":0}""")
+            .replace(""""casts":[]""", """"casts":[{"sections":["s","b"],"characters":[{"id":"anna","name":"Анна","gender":"f"}]}]""")
+        val pkg = LargeBookJson.read(json.byteInputStream(), false).book
+        assertEquals("anna", pkg.narratorFor(pkg.sections[0], "Я посмотрела в окно."))
+        assertNull(pkg.narratorFor(pkg.sections[1], "Он остановился."))
+        assertEquals("anna", pkg.narratorFor(null, "Я вздохну́ла."))
+        val conflict = pkg.copy(sections = pkg.sections + pkg.sections[0].copy(id = "c", narrator = null))
+        assertNull(conflict.narratorFor(null, "Я вздохнула."))
+        assertTrue(runCatching { BookPackage.parse(json.replace(""""narrator":"anna"""", """"narrator":"missing"""")) }.isFailure)
+    }
 }

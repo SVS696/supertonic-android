@@ -27,7 +27,29 @@ data class BookPackage(
     val voicePack: String? = null,
 ) {
     data class Entity(val name: String, val count: Int, val forms: List<String>)
-    data class Section(val id: String, val title: String, val cast: Int?)
+    data class Section(val id: String, val title: String, val cast: Int?,
+                       val narrator: String? = null, val narratorCues: List<Long> = emptyList())
+
+    // Short sentences cannot identify a chapter. Only use an explicit, unambiguous
+    // cue inside an already matched book. The empty ID selects the normal author.
+    private val cueSpeakers by lazy {
+        val map = HashMap<Long, String>()
+        val conflicts = HashSet<Long>()
+        for (section in sections) for (cue in section.narratorCues) {
+            val id = section.narrator.orEmpty()
+            if (map.putIfAbsent(cue, id)?.let { it != id } == true) conflicts += cue
+        }
+        conflicts.forEach { map.remove(it) }
+        map
+    }
+
+    fun narratorFor(section: Section?, text: String?): String? {
+        if (text != null && cueSpeakers.isNotEmpty()) {
+            val cue = BookFingerprint.hash(BookFingerprint.letters(text))
+            cueSpeakers[cue]?.let { return it.ifEmpty { null } }
+        }
+        return section?.narrator
+    }
     data class Cast(val sections: List<String>, val characters: List<Character>, val other: List<String>)
     data class Character(val id: String, val name: String, val gender: String, val speaker: Int, val mentions: Int,
                          val forms: List<String>, val voiceHint: String?, val ageGroup: String = "?")
@@ -86,7 +108,9 @@ data class BookPackage(
             }
             val book = o.getJSONObject("book")
             val sections = o.getJSONArray("sections").objects().map {
-                Section(it.getString("id"), it.optString("title"), if (it.isNull("cast")) null else it.getInt("cast"))
+                Section(it.getString("id"), it.optString("title"), if (it.isNull("cast")) null else it.getInt("cast"),
+                    if (it.isNull("narrator")) null else it.getString("narrator").ifBlank { null },
+                    it.optJSONArray("narrator_cues")?.strings()?.map(BookFingerprint::parse).orEmpty())
             }
             require(sections.isNotEmpty() && sections.map { it.id }.distinct().size == sections.size) { "Разделы книги повторяются или отсутствуют" }
             val casts = o.getJSONArray("casts").objects().map { c ->
@@ -102,6 +126,11 @@ data class BookPackage(
                 Cast(c.getJSONArray("sections").strings(), characters, c.optJSONArray("other")?.strings().orEmpty())
             }
             require(sections.all { it.cast == null || it.cast in casts.indices }) { "Раздел ссылается на несуществующий набор персонажей" }
+            for (section in sections) if (section.narrator != null) {
+                require(section.cast != null && casts[section.cast].characters.any { it.id == section.narrator }) {
+                    "Рассказчика нет в составе раздела ${section.id}"
+                }
+            }
             val known = sections.map { it.id }.toSet()
             val prints = o.getJSONObject("fingerprints")
             val fingerprints = prints.keys().asSequence().associateWith { sid ->

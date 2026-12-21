@@ -201,14 +201,18 @@ object BookVoices {
         VoiceRole.FEMALE -> assignment?.female
     } ?: defaultRole(ctx, book, role)
 
-    fun context(ctx: Context, position: BookMatcher.Position?): BookContext? {
+    fun context(ctx: Context, position: BookMatcher.Position?, text: String? = null): BookContext? {
         position ?: return null
         val pkg = runCatching { BookLibrary.get(ctx, position.book) }.getOrNull() ?: return null
         // A section without characters still reads with the book's narrator voice.
-        val index = pkg.sections.firstOrNull { it.id == position.section }?.cast ?: -1
+        val section = pkg.sections.firstOrNull { it.id == position.section }
+        val index = section?.cast ?: -1
         val cast = pkg.casts.getOrNull(index) ?: BookPackage.Cast(emptyList(), emptyList(), emptyList())
         val assignment = assignment(ctx, position.book, pkg, index)
-        val roles = VoiceRole.entries.associateWith { roleVoice(ctx, position.book, it, assignment) }
+        val narrator = pkg.narratorFor(section, text)?.let { assignment.characters[it] }
+        val roles = VoiceRole.entries.associateWith { role ->
+            if (role == VoiceRole.AUTHOR && narrator != null) narrator else roleVoice(ctx, position.book, role, assignment)
+        }
         return BookContext(position.book, position.section, cast, assignment.characters, roles, firstPerson(ctx, position.book))
     }
 

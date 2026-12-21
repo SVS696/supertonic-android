@@ -178,7 +178,7 @@ object LlmPreparation {
         val plan = if (roles) runCatching {
             // The prepared book (if this text belongs to one): its characters and voices, its first-person choice.
             val position = com.brahmadeo.supertonic.tts.books.BookMatcher.feed(ctx, caller, text)
-            val book = com.brahmadeo.supertonic.tts.books.BookVoices.context(ctx, position)
+            val book = com.brahmadeo.supertonic.tts.books.BookVoices.context(ctx, position, text)
             val replies = position?.let { com.brahmadeo.supertonic.tts.books.BookLibrary.replies(ctx, it.book) }
             if (replies != null && replies.size > 0) {
                 // «Разметка реплик»: every word's voice from the book; nothing found = narration, the author's.
@@ -293,7 +293,7 @@ object LlmPreparation {
                 "Готовый текст: книга найдена по тексту book=${only.first.id} chars=${text.length}")
         }
         val start: com.brahmadeo.supertonic.tts.books.BookMatcher.Position = position!!
-        val book = runCatching { com.brahmadeo.supertonic.tts.books.BookVoices.context(ctx, start) }.getOrNull()
+        val book = runCatching { com.brahmadeo.supertonic.tts.books.BookVoices.context(ctx, start, text) }.getOrNull()
         // The synthesis receives the prepared spelling, including stress marks and ё. Its plan must cover those
         // exact characters too; a plan over the incoming spelling is rejected by VoiceRolePlan.safe as a whole.
         val spoken = ready ?: return null

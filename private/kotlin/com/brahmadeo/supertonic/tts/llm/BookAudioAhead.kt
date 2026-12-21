@@ -66,7 +66,7 @@ internal object BookAudioAhead {
                     val spoken = PreparedText.prepare(pkg.prepared, line.text) ?: continue
                     val key = owner(line.text, stamp)
                     if (window.contains(key)) continue
-                    val cast = if (multi) BookVoices.context(ctx, BookMatcher.Position(book, line.section)) else null
+                    val cast = if (multi) BookVoices.context(ctx, BookMatcher.Position(book, line.section), line.text) else null
                     val plan = if (cast == null) emptyList() else pkg.replies.resolve(spoken, line.before) { role, who ->
                         cast.voiceOf(role, who)
                     }.orEmpty()
