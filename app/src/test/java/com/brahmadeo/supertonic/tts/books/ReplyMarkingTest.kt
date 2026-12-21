@@ -100,4 +100,20 @@ class ReplyMarkingTest {
         // A broken answer marks nothing and does not stop the book.
         assertEquals(1, ReplyMarking.mark(paragraphs, batches, pkg, { "не JSON" }).failed)
     }
+
+    @Test fun narratorChoiceAppliesToSpeechButNotTheAttribution() {
+        val text = "— Зябко? — спросил я."
+        val input = listOf(EpubBook.Paragraph(0, text))
+        val batches = ReplyMarking.batches(listOf(EpubBook.Section("s1", "I")), input, pkg)
+        fun roles(author: Boolean, id: String): List<String?> {
+            val answer = """{"paragraphs":[{"id":0,"segments":[{"start":0,"end":2,"role":"male","confidence":"clear","speaker":"$id"},{"start":2,"end":5,"role":"author","confidence":"clear"}]}]}"""
+            val result = ReplyMarking.mark(input, batches, pkg, { answer }, authorReadsSelf = author)
+            val codes = result.replies.getJSONArray("codes")
+            val index = ReplyIndex.parse(List(codes.length()) { codes.getString(it) }, result.replies.getString("index"))
+            return index.resolve(text, emptyList()) { _, _ -> null }!!.map { it.character }.distinct()
+        }
+        assertEquals(listOf("rogozhin", null), roles(false, "rogozhin"))
+        assertEquals(listOf<String?>(null), roles(true, "rogozhin"))
+        assertEquals(listOf<String?>(null), roles(false, "unknown"))
+    }
 }

@@ -116,15 +116,15 @@ internal object ReplyMarking {
      * («сказала Анна»): тогда все реплики читает общий голос «мужчина»/«женщина» — разные персонажи звучат одинаково.
      * Один повторный запрос с подсказкой; принимается, только если в нём есть имена. null — ответ остаётся прежним. */
     private fun renamed(batch: Batch, sent: Batch, result: List<List<VoiceRoleText>?>, texts: List<String>,
-                        cast: BookPackage.Cast, style: DialogueStyle, ask: (Batch) -> String): List<List<VoiceRoleText>?>? {
+                        cast: BookPackage.Cast, style: DialogueStyle, ask: (Batch) -> String, authorReadsSelf: Boolean): List<List<VoiceRoleText>?>? {
         if (cast.characters.isEmpty()) return null
         val speech = result.filterNotNull().flatten().filter { it.role != com.brahmadeo.supertonic.tts.llm.VoiceRole.AUTHOR }
         if (speech.size < UNNAMED_MIN_LINES || speech.any { it.character != null }) return null
         val persons = cast.characters.map { ReplyAnchors.Person(it.id, it.gender, it.forms + it.name) }
         if (texts.count { ReplyAnchors.of(it, persons, style).speaker != null } < UNNAMED_MIN_ANCHORS) return null
-        val prompt = runCatching { JSONObject(sent.prompt).put("review", UNNAMED_HINT).toString() }.getOrNull() ?: return null
+        val prompt = runCatching { JSONObject(sent.prompt).put("review", unnamedHint(authorReadsSelf)).toString() }.getOrNull() ?: return null
         val again = runCatching {
-            VoiceRoleProtocol.parseValidated(ask(sent.copy(prompt = prompt)), texts, BookContext(0, batch.section, cast, emptyMap()))
+            VoiceRoleProtocol.parseValidated(ask(sent.copy(prompt = prompt)), texts, BookContext(0, batch.section, cast, emptyMap()), authorReadsSelf)
         }.getOrElse { e -> if (e is java.util.concurrent.CancellationException) throw e; return null }
         // Повтор не должен терять реплики: абзац без ответа берётся из первого ответа.
         val merged = again.mapIndexed { k, plan -> plan ?: result[k] }
@@ -133,14 +133,16 @@ internal object ReplyMarking {
 
     private const val UNNAMED_MIN_LINES = 6
     private const val UNNAMED_MIN_ANCHORS = 2
-    private const val UNNAMED_HINT = "В прошлом ответе ни у одной реплики не был указан speaker, хотя в ремарках этого " +
+    private fun unnamedHint(authorReadsSelf: Boolean) = "В прошлом ответе ни у одной реплики не был указан speaker, хотя в ремарках этого " +
         "фрагмента говорящие названы по имени. Для каждой реплики, где говорящий из characters ясен по ремарке, по " +
         "обращению или по очерёдности диалога двух собеседников, укажи speaker = id. Эпизодическим лицам без id speaker " +
-        "не указывай; реплики рассказчика оставь author. Верни диапазоны исходных units, не переписывай текст."
+        "не указывай" + (if (authorReadsSelf) "; реплики рассказчика оставь author" else "") +
+        ". Верни диапазоны исходных units, не переписывай текст."
 
     /** Runs [batches] through [ask] (one at a time; an answer that cannot be parsed counts its paragraphs as failed). */
     fun mark(paragraphs: List<EpubBook.Paragraph>, batches: List<Batch>, pkg: BookPackage, ask: (Batch) -> String,
-             progress: (Int, Int) -> Unit = { _, _ -> }, check: () -> Unit = {}): Result {
+             progress: (Int, Int) -> Unit = { _, _ -> }, check: () -> Unit = {},
+             authorReadsSelf: Boolean = true): Result {
         val plans = arrayOfNulls<List<VoiceRoleText>>(paragraphs.size)
         val castCache = HashMap<String, BookPackage.Cast>()
         fun castOf(section: String): BookPackage.Cast = castCache.getOrPut(section) {
@@ -171,7 +173,7 @@ internal object ReplyMarking {
             } else batch.prompt
             val effectiveBatch = if (prompt === batch.prompt) batch else batch.copy(prompt = prompt)
             var split = false
-            val result = runCatching { VoiceRoleProtocol.parseValidated(ask(effectiveBatch), texts, BookContext(0, batch.section, cast, emptyMap())).toMutableList() }
+            val result = runCatching { VoiceRoleProtocol.parseValidated(ask(effectiveBatch), texts, BookContext(0, batch.section, cast, emptyMap()), authorReadsSelf).toMutableList() }
                 .getOrElse { e ->
                     if (e is java.util.concurrent.CancellationException) throw e
                     if (e is com.brahmadeo.supertonic.tts.llm.LlmProviders.CloudOutputLimitException && batch.paragraphs.size > 1) {
@@ -189,7 +191,7 @@ internal object ReplyMarking {
                     MutableList<List<VoiceRoleText>?>(texts.size) { null }
                 }
             if (split) continue
-            val named = renamed(batch, effectiveBatch, result, texts, cast, style, ask)
+            val named = renamed(batch, effectiveBatch, result, texts, cast, style, ask, authorReadsSelf)
             if (named != null) { result.indices.forEach { result[it] = named[it] }; unnamedRetried++ }
             doneBatches++
             // Narration sent along for context is the author's anyway: only the lines are kept and counted.
@@ -218,7 +220,7 @@ internal object ReplyMarking {
                 .put("review", "Проверь отдельно слова персонажа без тире и кавычек. Ремарка вроде «сказала она» или «сказал Иван» может стоять внутри вспоминаемой прямой речи: слова перед ремаркой и её продолжение принадлежат говорящему, сама ремарка и окружающее повествование — автору. First_person относится только к рассказчику, не к другим персонажам в его воспоминаниях. Если это косвенная речь или пересказ, оставь author. Верни диапазоны исходных units, не переписывай текст.")
                 .toString()
             val corrected = runCatching {
-                VoiceRoleProtocol.parseValidated(ask(Batch(section, listOf(i), prompt)), listOf(p.text), context).singleOrNull()
+                VoiceRoleProtocol.parseValidated(ask(Batch(section, listOf(i), prompt)), listOf(p.text), context, authorReadsSelf).singleOrNull()
             }.getOrElse { e -> if (e is java.util.concurrent.CancellationException) throw e; null }
             if (corrected != null) plans[i] = corrected
         }
@@ -247,7 +249,7 @@ internal object ReplyMarking {
             val prompt = JSONObject(VoiceRoleProtocol.prompt(listOf(p.text), before, context, firstPerson))
                 .put("review", ReplyAnchors.hint(anchor, cast.characters.associate { it.id to it.name })).toString()
             val corrected = runCatching {
-                VoiceRoleProtocol.parseValidated(ask(Batch(section, listOf(i), prompt)), listOf(p.text), context).singleOrNull()
+                VoiceRoleProtocol.parseValidated(ask(Batch(section, listOf(i), prompt)), listOf(p.text), context, authorReadsSelf).singleOrNull()
             }.getOrElse { e -> if (e is java.util.concurrent.CancellationException) throw e; null }
             if (corrected != null && !ReplyAnchors.conflicts(corrected, anchor, persons)) { plans[i] = corrected; anchorFixed++ }
             else if (anchor.speaker != null) { plans[i] = ReplyAnchors.enforce(corrected ?: plans[i]!!, anchor, persons); anchorForced++ }
@@ -267,7 +269,7 @@ internal object ReplyMarking {
         // принимается за рассказчика и теряет свой голос.
         val bookSpeakers = ReplyRepair.bookSpeakers(pkg.casts)
         for ((s, fp) in sectionsFirstPerson) {
-            if (!fp) continue
+            if (!fp || !authorReadsSelf) continue
             val cast = pkg.sections.getOrNull(s)?.id?.let { castOf(it) } ?: continue
             val rows = paragraphs.indices.filter { paragraphs[it].section == s }
             val narrator = ReplyRepair.narrator(bookSpeakers, rows.map { plans[it] },
@@ -296,7 +298,12 @@ internal object ReplyMarking {
             val localPlan = if (ReplyIndex.isDialogue(p.text)) runCatching {
                 local.plan(p.text, persons, sectionsFirstPerson[p.section] ?: false)
             }.getOrNull() else null
-            builder.add(p.text, merge(plans[i], localPlan))
+            plans[i] = merge(plans[i], localPlan)
+            builder.add(p.text, plans[i])
+        }
+        for ((i, p) in paragraphs.withIndex()) {
+            if (i % 256 == 0) check()
+            builder.refine(p.text, plans[i])
         }
         com.brahmadeo.supertonic.tts.utils.DiagLog.i("Books",
             "Разметка: абзацев=${paragraphs.size} размечено=$marked без_ответа=$failed окон=${builder.size} спорных=${builder.clashes} " +

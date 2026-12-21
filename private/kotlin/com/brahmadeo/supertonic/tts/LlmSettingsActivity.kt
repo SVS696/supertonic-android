@@ -503,7 +503,7 @@ class LlmSettingsActivity : ComponentActivity() {
                                 Toggle("Текст от первого лица — всегда", config.firstPerson) {
                                     config = config.copy(firstPerson = it); save()
                                 }
-                                Text("Рассказчик говорит «я»: его собственные реплики («— сказал я») читает голос автора. Действует для всех текстов; " +
+                                Text("При подготовке реплик включите, чтобы слова «я» в диалоге читал автор. Выключите, чтобы модель выбрала голос персонажа, если узнает рассказчика в этой главе. Готовая разметка не меняется. Действует для всех текстов; " +
                                     "для отдельной книги можно включить или выключить на экране «Книги с голосами персонажей».", style = MaterialTheme.typography.bodySmall)
                                 if (config.mode == LlmMode.OFF) Text("Включите LLM-обработку для определения ролей. При выключенной LLM используется обычный выбранный голос.")
                                 val roleVoices = com.brahmadeo.supertonic.tts.utils.AssetManager.russianVoices(this@LlmSettingsActivity)

@@ -800,10 +800,24 @@ object BookPreparation {
     /** «Разметка реплик»: the role request over the dialogue paragraphs, without thinking (one sentence of roles per
      * paragraph does not need it; the reading-time request uses none either). */
     private fun markReplies(plan: BookPreparationPlan, pkg: BookPackage, folder: File, source: Source,
-                            cancel: LlmProviders.CloudCancellation, startedAt: Long): ReplyMarking.Result {
+                            cancel: LlmProviders.CloudCancellation, startedAt: Long,
+                            explicitMode: Boolean? = null): ReplyMarking.Result {
         val batches = ReplyMarking.batches(plan.sections, plan.paragraphs, pkg)
-        return ReplyMarking.mark(plan.paragraphs, batches, pkg, { batch -> roleRequest(folder, batch.prompt, source, cancel) },
-            { done, all -> mutable.value = State(true, "Разметка реплик", done, all, startedAt = startedAt) }, cancel::check)
+        val system = PromptOverrides.get("roles")
+        // Автовозобновление не должно повторно оплачивать всю разметку после обновления.
+        // Явная команда разметить реплики существующей книги использует выбранный режим.
+        val authorReadsSelf = explicitMode ?: (source.config.firstPerson || batches.firstOrNull()?.let { first ->
+            val cached = File(folder, answerName("roles", system, VoiceRoleProtocol.schema(), first.prompt))
+            cached.isFile && runCatching { validRoles(first.prompt, cached.readText()) }.getOrDefault(false)
+        } == true)
+        val instruction = VoiceRoleProtocol.preparationInstruction(system, authorReadsSelf)
+        val titles = pkg.sections.associate { it.id to it.title }
+        return ReplyMarking.mark(plan.paragraphs, batches, pkg, { batch ->
+            val prompt = if (authorReadsSelf) batch.prompt else JSONObject(batch.prompt)
+                .put("section_title", titles[batch.section]).toString()
+            roleRequest(folder, prompt, instruction, source, cancel)
+        },
+            { done, all -> mutable.value = State(true, "Разметка реплик", done, all, startedAt = startedAt) }, cancel::check, authorReadsSelf)
     }
 
     /** Only the replies of a book already in the library (the same edition: its sections must match). */
@@ -813,7 +827,8 @@ object BookPreparation {
         require(plan.sections.map { it.id } == pkg.sections.map { it.id }) {
             "В книге другие разделы, чем в подготовленной: выберите тот же файл EPUB/FB2, из которого её готовили"
         }
-        val marking = markReplies(plan, pkg, folder, source, cancel, startedAt)
+        val marking = markReplies(plan, pkg, folder, source, cancel, startedAt,
+            BookVoices.firstPerson(ctx, id) ?: source.config.firstPerson)
         val json = JSONObject(requireNotNull(BookLibrary.json(ctx, id))).put("replies", marking.replies).toString()
         require(json.toByteArray().size <= BookPackage.MAX_BYTES) { "Файл подготовленной книги слишком велик" }
         BookPackage.parse(json)
@@ -1037,8 +1052,8 @@ object BookPreparation {
     }.getOrDefault(false)
 
     /** One role request, cached by its prompt: up to three attempts on network or server errors. */
-    private fun roleRequest(folder: File, prompt: String, source: Source, cancel: LlmProviders.CloudCancellation): String =
-        jsonRequest(folder, "roles", prompt, PromptOverrides.get("roles"), VoiceRoleProtocol.schema(), "paragraphs", source, cancel)
+    private fun roleRequest(folder: File, prompt: String, instruction: String, source: Source, cancel: LlmProviders.CloudCancellation): String =
+        jsonRequest(folder, "roles", prompt, instruction, VoiceRoleProtocol.schema(), "paragraphs", source, cancel)
 
     /** One JSON request without thinking, cached by its prompt under [kind]; saved only when it has [field]
      * (null: the scene list [SceneMarking.scenes] can be read from it). */

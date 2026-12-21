@@ -767,7 +767,7 @@ class BooksActivity : ComponentActivity() {
         BookToggle("Текст от первого лица", ownFirstPerson ?: globalFirstPerson) { on ->
             voicePreview.stop(); BookVoices.setFirstPerson(this, book, on); changed()
         }
-        Text("Рассказчик говорит «я»: его собственные реплики («— сказал я») читает голос автора. " +
+        Text("При подготовке реплик включите, чтобы слова «я» в диалоге читал автор. Выключите, чтобы модель выбрала голос персонажа, если узнает рассказчика в этой главе. Готовая разметка не меняется. " +
             (if (ownFirstPerson == null) "Сейчас — как в настройках мультиголоса." else "Выбрано для этой книги."), style = MaterialTheme.typography.bodySmall)
         if (ownFirstPerson != null) TextButton(onClick = { voicePreview.stop(); BookVoices.setFirstPerson(this, book, null); changed() }) {
             Text("Как в настройках мультиголоса")

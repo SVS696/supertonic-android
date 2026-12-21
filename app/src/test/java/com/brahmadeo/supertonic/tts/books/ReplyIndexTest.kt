@@ -120,4 +120,22 @@ class ReplyIndexTest {
         assertNull(idx.resolve(unrelated, listOf("вчера", "у", "дома")) { _, _ -> null })
         assertEquals(VoiceRole.FEMALE, idx.resolve(spoken, emptyList()) { _, _ -> null }!!.first().role)
     }
+
+    @Test fun conflictingLeftContextUsesFollowingWordOnlyWhenAvailable() {
+        val speaker = VoiceRoleText("— Я помню тот день, ", VoiceRole.FEMALE, "anna")
+        val tag = VoiceRoleText("— сказала я. ", VoiceRole.AUTHOR)
+        val a = listOf(speaker, tag, speaker.copy(text = "— Но завтра уезжаю."))
+        val b = listOf(speaker, tag.copy(text = "— сказала я. Но время прошло."))
+        val builder = ReplyIndex.Companion.Builder()
+        val plans = listOf(a, b)
+        fun line(parts: List<VoiceRoleText>) = parts.joinToString("") { it.text }
+        plans.forEach { builder.add(line(it), it) }
+        plans.forEach { builder.refine(line(it), it) }
+        val (codes, data) = builder.export()
+        val index = ReplyIndex.parse(codes, data)
+        for (plan in plans) {
+            val parts = index.resolve(line(plan), emptyList()) { _, _ -> null }!!
+            assertEquals(plan, parts)
+        }
+    }
 }

@@ -30,7 +30,13 @@ class ReplyIndex private constructor(private val keys: LongArray, private val va
         val found = words.mapIndexed { i, u ->
             window.addLast(letters(units[u].value)); while (window.size > WINDOW) window.removeFirst()
             // Короткое окно — начало куска: там ключ тоже есть, если слова стоят в начале абзаца книги.
-            voiceOf(key(window)) ?: if (i < WINDOW - 1) voiceOf(startKey(start, i)) else null
+            val left = key(window)
+            voiceOf(left) ?: (if (i < WINDOW - 1) voiceOf(startKey(start, i)) else null)
+                ?: if (window.size == WINDOW && i + 1 < words.size) {
+                    val next = letters(units[words[i + 1]].value)
+                    voiceOf(nextKey(left, next)) ?: if (i + 2 < words.size)
+                        voiceOf(nextKey(left, next + " " + letters(units[words[i + 2]].value))) else null
+                } else null
         }
         if (found.all { it == null }) return null
         // An external context can accidentally make a single leading window match another reply.
@@ -66,6 +72,7 @@ class ReplyIndex private constructor(private val keys: LongArray, private val va
 
         /** Lowercase letters and digits of a word (ё → е, no stress marks). */
         fun letters(word: String) = BookFingerprint.letters(word)
+        private fun nextKey(left: Long, right: String) = BookFingerprint.hash("\u0001next$left $right")
         fun key(window: Collection<String>) = BookFingerprint.hash(window.joinToString(" "))
         /** Separate namespace for the first words of a paragraph: enough following words identify its beginning
          * when a reader starts here without the preceding paragraph. Ordinary word windows stay unchanged. */
@@ -138,6 +145,37 @@ class ReplyIndex private constructor(private val keys: LongArray, private val va
                     putVoice(k, v)
                 }
             }
+            // Второй проход только для спорных окон. «Сказала я. — Но ...» может совпасть
+            // с авторским текстом. Если продолжения тоже совпали, не выбираем голос наугад.
+            private val prior = ArrayDeque<String>()
+            fun refine(paragraph: String, plan: List<VoiceRoleText>?) {
+                if (clash.isEmpty()) return
+                val tokens = unit.findAll(paragraph).filter { letters(it.value).isNotEmpty() }.toList()
+                val words = tokens.map { letters(it.value) }
+                val parts = plan?.takeIf { it.joinToString("") { part -> part.text } == paragraph }
+                var part = 0
+                var end = parts?.firstOrNull()?.text?.length ?: 0
+                for ((i, word) in words.withIndex()) {
+                    prior.addLast(word)
+                    if (prior.size > WINDOW) prior.removeFirst()
+                    if (prior.size < WINDOW || i == words.lastIndex) continue
+                    val left = key(prior)
+                    if (left !in clash) continue
+                    val pos = tokens[i].range.first + tokens[i].value.indexOfFirst { it.isLetterOrDigit() }
+                    while (parts != null && part < parts.lastIndex && pos >= end) end += parts[++part].text.length
+                    val v = parts?.getOrNull(part)?.let {
+                        Voice(it.role, if (it.role == VoiceRole.AUTHOR) null else it.character)
+                    }
+                    for (n in 1..minOf(2, words.lastIndex - i)) {
+                        val k = nextKey(left, words.subList(i + 1, i + 1 + n).joinToString(" "))
+                        if (v == null || k in clash || entries.putIfAbsent(k, v)?.let { it != v } == true) {
+                            entries.remove(k)
+                            clash += k
+                        }
+                    }
+                }
+            }
+
             /** (codes, base64 index) for the package. */
             fun export(): Pair<List<String>, String> {
                 val codes = entries.values.map(::code).distinct().sorted()
