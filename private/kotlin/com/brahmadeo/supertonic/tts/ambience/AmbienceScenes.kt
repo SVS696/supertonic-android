@@ -25,7 +25,7 @@ internal object AmbienceScenes {
                       /** «Спектакль»: a sound accompanying the action — half the events volume. */
                       val soft: Boolean = false,
                       /** "" near, "far", "behind" (a wall or a door). */
-                      val distance: String = "")
+                      val distance: String = "", val directed: Boolean = false)
     data class Tag(val scene: AmbiencePlayer.Scene?, val chapter: Boolean, val chapterSound: java.io.File? = null,
                    val events: List<Moment> = emptyList(), val words: Int = 0,
                    /** «Музыка по настроению»: the music of the passage (or chapter), played where there is no scene. */
@@ -49,6 +49,7 @@ internal object AmbienceScenes {
         if (text.isNullOrBlank() || !(sounds || withEvents || withMood || AmbienceSettings.chapters(prefs))) return Tag(null, false)
         val state = synchronized(states) { states.getOrPut(owner) { State() } }
         if (flush) { state.before = emptyList(); state.section = null; state.frozen = null } // the reader jumped: the previous words are elsewhere
+        var directed = false
         var chapter = false
         var chapterSound: java.io.File? = null
         val moments = ArrayList<Moment>()
@@ -72,8 +73,9 @@ internal object AmbienceScenes {
             chapter = state.section != null && state.section != section && state.section?.first == position.book
             state.section = section
             val scenes = BookLibrary.scenes(context, position.book)
+            directed = scenes.directed
             val sha = BookLibrary.contentSha(context, position.book) ?: return@runCatching null
-            if (chapter) chapterSound = BookFiles.event(context, sha, com.brahmadeo.supertonic.tts.books.EventIndex.CHAPTER_ID)
+            if (chapter && !directed) chapterSound = BookFiles.event(context, sha, com.brahmadeo.supertonic.tts.books.EventIndex.CHAPTER_ID)
             // Место реплики: от него зависят и фон, и закреплённые за местом музыка с напряжением. Короткий кусок
             // без узнанных слов места не меняет; вне сцен места нет.
             val located = scenes.find(text, before)
@@ -87,7 +89,7 @@ internal object AmbienceScenes {
             if (withEvents) for (hit in scenes.events.hitAll(text, before)) {
                 val human = HumanReactions.contains(hit.event.kind, hit.event.sound)
                 val file = BookFiles.event(context, sha, com.brahmadeo.supertonic.tts.books.EventIndex.fileKey(hit.event)) ?: continue
-                moments += Moment(file, hit.word, human, hit.event.soft, hit.event.distance)
+                moments += Moment(file, hit.word, human, hit.event.soft, hit.event.distance, directed)
                 trace(context, "event ${hit.event.id} at word ${hit.word} of ${words.size}")
             }
             if (withTension && !scenes.tension.isEmpty) {
@@ -139,7 +141,10 @@ internal object AmbienceScenes {
             }
             // The first N variants (the setting may have been lowered after more were made).
             val n = AmbienceBook.variants(context, scenes.locations.size)
-            val files = BookFiles.sounds(context, sha, location.id).filter { it.name.substringAfter('_').substringBefore('.').toIntOrNull()?.let { k -> k < n } == true }
+            val files = if (directed) {
+                val dir = BookFiles.ambience(context, sha)
+                (0 until n).map { java.io.File(dir, "${location.id}_$it.m4a") }.filter { it.isFile }
+            } else BookFiles.sounds(context, sha, location.id).filter { it.name.substringAfter('_').substringBefore('.').toIntOrNull()?.let { k -> k < n } == true }
             trace(context, "book=${position.book} at=${location.id} files=${files.size}")
             val tenseFiles = if (location.peak >= 2) BookFiles.sounds(context, sha, "${location.id}t") else emptyList()
             val tense = AmbiencePlayer.Scene("$sha/${location.id}t", location.name, tenseFiles, location.sound,
@@ -148,7 +153,7 @@ internal object AmbienceScenes {
                 ScenePacing.activePlace(location.sound)).takeIf { files.isNotEmpty() }.also { state.scene = it }
         }.getOrElse { trace(context, "error ${it.javaClass.simpleName}"); null }
         if (chapter) trace(context, "chapter starts")
-        val steps = runCatching { com.brahmadeo.supertonic.tts.llm.VoiceEffects.steps(context, text) }.getOrDefault(emptyList())
+        val steps = if (directed) emptyList() else runCatching { com.brahmadeo.supertonic.tts.llm.VoiceEffects.steps(context, text) }.getOrDefault(emptyList())
         return Tag(scene, chapter, chapterSound, moments, wordCount, mood, tension, steps, beat)
     }
 

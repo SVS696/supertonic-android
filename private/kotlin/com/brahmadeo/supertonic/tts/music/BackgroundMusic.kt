@@ -305,7 +305,7 @@ object BackgroundMusic {
                 player.oneShot(ctx, moment.file, at, level * (if (moment.soft) SOFT_EVENT else 1f) * (if (far) DISTANT else 1f) *
                     (if (close) 0.5f else 1f), mix,
                     humanReaction = moment.humanReaction, muffled = far && moment.distance == "behind", pan = pan, event = true,
-                    fromNear = nearAt)
+                    fromNear = nearAt, directed = moment.directed)
             }
         }
         // A character walking in the author's text: their footsteps move from where they stood to where they go, so the

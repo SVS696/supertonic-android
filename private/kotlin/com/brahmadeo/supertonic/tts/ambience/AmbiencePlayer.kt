@@ -256,7 +256,7 @@ internal object AmbiencePlayer {
                 /** «Стереосцена»: −1 слева … 1 справа. */
                 pan: Float = 0f,
                 /** A moving sound (footsteps): from [pan] to this place (headphone scene; ×180 = degrees, may pass behind). */
-                toPan: Float? = null, fromNear: Float = 1f, toNear: Float = fromNear, event: Boolean = false) {
+                toPan: Float? = null, fromNear: Float = 1f, toNear: Float = fromNear, event: Boolean = false, directed: Boolean = false) {
         val left = 1f - pan.coerceIn(0f, 1f); val right = 1f + pan.coerceIn(-1f, 0f)
         lateinit var run: Runnable
         run = Runnable {
@@ -271,6 +271,8 @@ internal object AmbiencePlayer {
             }
             // An event is still sounding: the next one is skipped, two sounds never overlap (the voice is what matters).
             // «Накладывать звуки» разрешает наложение — но не больше [EventMix.MAX_SHOTS] сразу: дальше уже каша.
+            if (directed && file == lastCue && android.os.SystemClock.elapsedRealtime() - lastCueAt < 8000L)
+                return@Runnable
             val busy = shots.isNotEmpty() || android.os.SystemClock.elapsedRealtime() < shotUntil
             if (EventMix.blocked(mix, busy, shots.size)) {
                 if (mix) {
@@ -281,7 +283,7 @@ internal object AmbiencePlayer {
                 return@Runnable
             }
             // Наложение: каждый следующий звук тише на −1,4 дБ за каждый уже звучащий, иначе сумма даёт перегруз.
-            val vary = event && AmbienceSettings.variation(ctx.getSharedPreferences("SupertonicPrefs", 0))
+            val vary = event && !directed && AmbienceSettings.variation(ctx.getSharedPreferences("SupertonicPrefs", 0))
             // «Живые повторы»: ±2 дБ и ±5 % темпа/высоты (голосовые реакции ±2 %: иначе меняется возраст голоса).
             val level = volume * EventMix.overlapGain(if (mix) shots.size else 0) *
                 (if (vary) Math.pow(10.0, kotlin.random.Random.nextDouble(-2.0, 2.0) / 20.0).toFloat() else 1f)
@@ -307,6 +309,10 @@ internal object AmbiencePlayer {
                 pendingVoice = v; pendingPlayer = null; pendingMuffle = null
                 // Плавное появление: 4 шага по 20 мс от нуля — нет щелчка в начале клипа.
                 p.setVolume(0f, 0f)
+                if (directed) {
+                    lastCue = file
+                    lastCueAt = android.os.SystemClock.elapsedRealtime()
+                }
                 shots += v
                 // Сколько звучит клип — столько следующий и ждёт (длительность иногда 0 сразу после prepare).
                 // В базе клип 8 с — это запас на затухание; звучит столько, сколько выбрано в настройках.
@@ -331,10 +337,13 @@ internal object AmbiencePlayer {
                 p.setOnPreparedListener {
                     if (v !in shots) return@setOnPreparedListener
                     shotUntil = android.os.SystemClock.elapsedRealtime() + limit
+                    // Short mastered cues already have a ramp. A 250 ms fade erases their attack.
+                    if (directed) p.setVolume(level * left, level * right)
                     p.start()
+                    if (directed && limit == length) return@setOnPreparedListener
                     // Organic: a soft rise (≈250 ms) and a long equal-power fade (up to 1.5 s, at most the latter half of
                     // the sound), also at the natural end of the clip — the sound melts into the scene, never cuts.
-                    val inSteps = 10
+                    val inSteps = if (directed) 0 else 10
                     val inStep = 25L
                     for (i in 1..inSteps) {
                         val r = Runnable {
@@ -396,7 +405,10 @@ internal object AmbiencePlayer {
 
 
     /** Pause, stop: the events and chapter sounds still waiting are dropped and the sounding ones stop. Main thread. */
+    private var lastCue: java.io.File? = null
+    private var lastCueAt = 0L
     private fun cancelShots() {
+        lastCue = null
         turns.clear()
         pending.forEach { handler.removeCallbacks(it) }; pending.clear()
         shots.forEach { runCatching { it.player.setVolume(0f, 0f) }; it.release() }; shots.clear()

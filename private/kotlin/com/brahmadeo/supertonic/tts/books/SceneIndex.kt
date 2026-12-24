@@ -15,9 +15,11 @@ class SceneIndex private constructor(private val keys: LongArray, private val va
                                      val tension: TensionIndex = TensionIndex.EMPTY,
                                      /** Ездят ли в мире книги машины (разметка подготовки); false — историческая или сказочная
                                      * книга: звуки мест без автомобилей. null — неизвестно (книга размечена раньше). */
-                                     val motorVehicles: Boolean? = null) {
-    fun withMotorVehicles(value: Boolean?) = SceneIndex(keys, values, locations, events, moods, tension, value)
-    fun withEvents(value: EventIndex) = SceneIndex(keys, values, locations, value, moods, tension, motorVehicles)
+                                     val motorVehicles: Boolean? = null,
+                                     /** All scene clips and precisely timed effects are supplied by this book. */
+                                     val directed: Boolean = false) {
+    fun withMotorVehicles(value: Boolean?) = SceneIndex(keys, values, locations, events, moods, tension, value, directed)
+    fun withEvents(value: EventIndex) = SceneIndex(keys, values, locations, value, moods, tension, motorVehicles, directed)
 
     /** [sound]: the English prompt of the steady background for the ambience generator; [accents]: occasional events
      * of the place (a distant locomotive whistle), each in a variant of its own; [paragraphs]: how much of the book is there. */
@@ -66,6 +68,7 @@ class SceneIndex private constructor(private val keys: LongArray, private val va
             .apply { if (events.events.isNotEmpty()) put("events", events.toJson()) }
             .apply { if (moods.moods.isNotEmpty()) put("moods", moods.toJson()) }
             .apply { if (!tension.isEmpty) put("tension", tension.toJson()) }
+            .apply { if (directed) put("directed", true) }
             .apply { motorVehicles?.let { put("motor_vehicles", it) } }
     }
 
@@ -124,7 +127,7 @@ class SceneIndex private constructor(private val keys: LongArray, private val va
             val moods = o.optJSONObject("moods")?.let { MoodIndex.parse(it) } ?: MoodIndex.EMPTY
             val tension = o.optJSONObject("tension")?.let { runCatching { TensionIndex.parse(it) }.getOrNull() } ?: TensionIndex.EMPTY
             val motor = if (o.has("motor_vehicles") && !o.isNull("motor_vehicles")) o.optBoolean("motor_vehicles") else null
-            return SceneIndex(keys, values, locations, events, moods, tension, motor)
+            return SceneIndex(keys, values, locations, events, moods, tension, motor, o.optBoolean("directed", false))
         }
 
         val EMPTY = SceneIndex(LongArray(0), ShortArray(0), emptyList())

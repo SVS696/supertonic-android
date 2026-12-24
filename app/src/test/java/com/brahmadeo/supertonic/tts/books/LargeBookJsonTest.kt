@@ -75,4 +75,15 @@ class LargeBookJsonTest {
         assertNull(conflict.narratorFor(null, "Я вздохнула."))
         assertTrue(runCatching { BookPackage.parse(json.replace(""""narrator":"anna"""", """"narrator":"missing"""")) }.isFailure)
     }
+
+    @Test fun onlyBooksWithDirectedSoundOptOutOfAutomaticEffects() {
+        val layer = SceneIndex.EMPTY.toJson().put("directed", true)
+        val json = JSONObject(source).put("ambience", layer).toString()
+        val index = LargeBookJson.read(json.byteInputStream(), false).book.scenes
+        assertTrue(index.directed)
+        val copy = index.withMotorVehicles(true).withEvents(EventIndex.EMPTY)
+        assertTrue(SceneIndex.parse(copy.toJson()).directed)
+        assertFalse(BookPackage.parse(source).scenes.directed)
+        assertFalse(SceneIndex.parse(SceneIndex.EMPTY.toJson()).directed)
+    }
 }

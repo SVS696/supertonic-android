@@ -186,7 +186,7 @@ object AmbienceBook {
                 Job("${m.id}_$k.m4a", MusicEnhance.prompt(prompt), SECONDS, m.music.hashCode().toLong() * 31 + k, m.id,
                     if (tension) m.music + TENSION_RECIPE else m.music, "музыка: ${m.name}", music = true)
             } }
-        return places + events + chapter + music
+        return if (scenes.directed) places + events + music else places + events + chapter + music
     }
 
     /** Copies the clips of [job] from the shared bank into the book — all variants of the kind, so the same action
